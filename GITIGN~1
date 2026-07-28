@@ -1,0 +1,21 @@
+# Run artefacts - these contain customer paths, owners and SDDLs.
+# Never commit them.
+DriveAccessBackups/
+*.acl
+permissions-*.csv
+owner-changes.csv
+CHANGE-REPORT.txt
+run.log
+selftest.log
+child-output/
+
+# Windows
+Thumbs.db
+desktop.ini
+$RECYCLE.BIN/
+
+# Editors
+.vscode/
+.idea/
+*.swp
+*~

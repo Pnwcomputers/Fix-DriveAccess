@@ -1,0 +1,6 @@
+# PowerShell on Windows is happiest with CRLF; keep it stable across clones.
+*.ps1   text eol=crlf
+*.psd1  text eol=crlf
+*.md    text eol=lf
+*.yml   text eol=lf
+LICENSE text eol=lf

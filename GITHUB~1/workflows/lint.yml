@@ -1,0 +1,95 @@
+name: Lint
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  psscriptanalyzer:
+    name: PSScriptAnalyzer
+    # Windows runner: this is a Windows-only tool and several of its calls
+    # (Get-Acl, Get-Volume, takeown) only exist there. Linting on Linux would
+    # give a misleading result.
+    runs-on: windows-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Show PowerShell version
+        shell: powershell
+        run: $PSVersionTable | Format-List
+
+      - name: Parse check (AST)
+        shell: powershell
+        run: |
+          # A parse error means the script cannot run AT ALL - including every
+          # safety check inside it. This gate exists because a PowerShell-7-only
+          # construct once shipped that would not parse on 5.1.
+          $errors = $null
+          $tokens = $null
+          [System.Management.Automation.Language.Parser]::ParseFile(
+            (Resolve-Path .\Fix-DriveAccess.ps1).Path, [ref]$tokens, [ref]$errors) | Out-Null
+
+          if ($errors -and $errors.Count -gt 0) {
+            Write-Host "::error::Script failed to parse - $($errors.Count) error(s)"
+            foreach ($e in $errors) {
+              Write-Host "::error file=Fix-DriveAccess.ps1,line=$($e.Extent.StartLineNumber)::$($e.Message)"
+            }
+            exit 1
+          }
+          Write-Host "Parsed cleanly: $($tokens.Count) tokens."
+
+      - name: Install PSScriptAnalyzer
+        shell: powershell
+        run: |
+          Set-PSRepository -Name PSGallery -InstallationPolicy Trusted
+          Install-Module PSScriptAnalyzer -Force -Scope CurrentUser
+          Import-Module PSScriptAnalyzer
+          (Get-Module PSScriptAnalyzer).Version
+
+      - name: Run PSScriptAnalyzer
+        shell: powershell
+        run: |
+          $results = Invoke-ScriptAnalyzer -Path .\Fix-DriveAccess.ps1 `
+            -Settings .\PSScriptAnalyzerSettings.psd1
+
+          if ($results) {
+            $results | Format-Table -AutoSize Severity, RuleName, Line, Message | Out-String -Width 200 | Write-Host
+            foreach ($r in $results) {
+              $lvl = if ($r.Severity -eq 'Error') { 'error' } else { 'warning' }
+              Write-Host "::$lvl file=Fix-DriveAccess.ps1,line=$($r.Line)::$($r.RuleName): $($r.Message)"
+            }
+          } else {
+            Write-Host "No findings."
+          }
+
+          $errCount = @($results | Where-Object { $_.Severity -eq 'Error' }).Count
+          if ($errCount -gt 0) {
+            Write-Host "::error::$errCount PSScriptAnalyzer error(s)"
+            exit 1
+          }
+
+      - name: Guard against destructive switches
+        shell: powershell
+        run: |
+          # These are the switches that delete or replace ACLs wholesale. They
+          # must never appear in an executed argument list. Documentation
+          # strings mentioning them are fine, so only real code is checked.
+          $lines = Get-Content .\Fix-DriveAccess.ps1
+          $bad = @()
+
+          # robocopy deleting switches, in an argument array assignment
+          $bad += $lines | Select-String -Pattern 'roboArgs\s*\+?=.*(/MIR|/PURGE|/MOV\b|/MOVE)'
+          # icacls ACL-destroying operations, in an argument array
+          $bad += $lines | Select-String -Pattern "Arguments.*'/reset'"
+          # the destructive takeown form, outside the %TEMP%-fenced self test
+          $bad += $lines | Select-String -Pattern "takeown.*'/R'.*'/D'" |
+                  Where-Object { $_.Line -notmatch 'AlwaysRun' }
+
+          if ($bad) {
+            foreach ($b in $bad) { Write-Host "::error::Destructive switch in executable code: $($b.Line.Trim())" }
+            exit 1
+          }
+          Write-Host "No destructive switches in executable code paths."
