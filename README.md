@@ -67,6 +67,13 @@ dead machine's SIDs without altering a single permission on the source.
 For a data-recovery job this is the correct first move: get the data off,
 verify it, and only then decide whether the original drive needs fixing.
 
+**Use a new or empty, dedicated destination folder.** Rescue rejects existing files,
+subdirectories, volume/share roots and destinations it cannot inspect. This also
+applies to `-DryRun`; `-WhatIf` is only an action preview. A failed or interrupted
+copy must be retried into a different folder: in-place resume is intentionally
+not supported. Keep the partial copy for later comparison. Do not let other
+processes write into the recovery destination while the copy runs.
+
 Rescue compares the observed source metadata before and after copying, within
 the configured scan depth. This does not verify file contents or unreadable items.
 
