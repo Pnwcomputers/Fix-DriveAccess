@@ -232,6 +232,97 @@ try {
         Assert-Throws { Invoke-PnwcVerifiedRecovery -Source $f.Source -Destination (Join-Path $caseRoot 'CASE-102\Recovery') -CaseRoot $caseRoot -CaseId 'CASE-102' } 'strictly below'
         Assert-Throws { Invoke-PnwcVerifiedRecovery -Source $f.Source -Destination (Join-Path $caseRoot 'OTHER\Recovery\copy') -CaseRoot $caseRoot -CaseId 'CASE-102' } 'strictly below'
     }
+    Test-Case 'RecordUnsupported records a source junction without following it and reports Partial' {
+        $f = New-Fixture
+        New-Item -ItemType Junction -Path (Join-Path $f.Source 'link') -Target (Join-Path $f.Source 'nested') | Out-Null
+        $result = Invoke-PnwcVerifiedRecovery -Source $f.Source -Destination $f.Destination -RecordUnsupported
+        Assert-True ($result.Status -eq 'Partial' -and $result.ExitCode -eq 10 -and $result.Excluded -eq 1) 'Junction was not recorded as a partial outcome.'
+        Assert-True ($result.ExcludedSample[0].RelativePath -eq 'link' -and $result.ExcludedSample[0].Reason -eq 'ReparsePoint') 'Wrong exclusion record.'
+        Assert-True ($result.Files -eq 3 -and $result.Copied -eq 3) 'Ordinary files were not all recovered.'
+        Assert-True (-not (Test-Path -LiteralPath (Join-Path $f.Destination 'link'))) 'Excluded junction was materialized in the destination.'
+        $manifest = [IO.File]::ReadAllText((Join-Path $f.Destination '.pnwc-recovery\manifest.json')) | ConvertFrom-Json
+        Assert-True ($manifest.UnsupportedItems -eq 'Record' -and @($manifest.Inventory.Excluded).Count -eq 1) 'Manifest lacks the pinned exclusion list.'
+        $again = Invoke-PnwcVerifiedRecovery -Source $f.Source -Destination $f.Destination -Resume -RecordUnsupported
+        Assert-True ($again.Copied -eq 0 -and $again.VerifiedExisting -eq 3 -and $again.ExitCode -eq 10) 'Record-mode resume did not verify existing copies.'
+    }
+    Test-Case 'Default mode still refuses the same junction, and resume mode must match the first run' {
+        $f = New-Fixture
+        New-Item -ItemType Junction -Path (Join-Path $f.Source 'link') -Target (Join-Path $f.Source 'nested') | Out-Null
+        Assert-Throws { Invoke-PnwcVerifiedRecovery -Source $f.Source -Destination $f.Destination } 'Reparse points'
+        Invoke-PnwcVerifiedRecovery -Source $f.Source -Destination $f.Destination -RecordUnsupported | Out-Null
+        Assert-Throws { Invoke-PnwcVerifiedRecovery -Source $f.Source -Destination $f.Destination -Resume } 'mode does not match'
+        $g = New-Fixture
+        Invoke-PnwcVerifiedRecovery -Source $g.Source -Destination $g.Destination | Out-Null
+        Assert-Throws { Invoke-PnwcVerifiedRecovery -Source $g.Source -Destination $g.Destination -Resume -RecordUnsupported } 'mode does not match'
+    }
+    Test-Case 'A clean source in record mode succeeds with an empty exclusion list' {
+        $f = New-Fixture
+        $result = Invoke-PnwcVerifiedRecovery -Source $f.Source -Destination $f.Destination -RecordUnsupported
+        Assert-True ($result.Status -eq 'Succeeded' -and $result.ExitCode -eq 0 -and $result.Excluded -eq 0) 'Clean record-mode run was not a success.'
+        $again = Invoke-PnwcVerifiedRecovery -Source $f.Source -Destination $f.Destination -Resume -RecordUnsupported
+        Assert-True ($again.VerifiedExisting -eq 3) 'Empty exclusion list did not survive a manifest round trip.'
+    }
+    Test-Case 'A file locked by another handle is recorded as Unreadable; releasing it refuses resume' {
+        $f = New-Fixture
+        $locked = Join-Path $f.Source 'nested\locked.txt'
+        [IO.File]::WriteAllText($locked, 'held open without sharing')
+        $handle = [IO.File]::Open($locked, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::None)
+        try {
+            Assert-Throws { Invoke-PnwcVerifiedRecovery -Source $f.Source -Destination (Join-Path $f.Root 'default') } 'another process|being used'
+            $result = Invoke-PnwcVerifiedRecovery -Source $f.Source -Destination $f.Destination -RecordUnsupported
+        } finally { $handle.Dispose() }
+        Assert-True ($result.ExitCode -eq 10 -and $result.ExcludedByReason.Unreadable -eq 1 -and $result.ExcludedSample[0].RelativePath -eq 'nested\locked.txt') 'Locked file was not recorded as unreadable.'
+        Assert-True (-not [IO.File]::Exists((Join-Path $f.Destination 'nested\locked.txt'))) 'Unreadable file appeared in the destination.'
+        Assert-Throws { Invoke-PnwcVerifiedRecovery -Source $f.Source -Destination $f.Destination -Resume -RecordUnsupported } 'Source inventory/content changed'
+    }
+    Test-Case 'Unreadable subdirectories and unsupported names are recorded; other failures still stop' {
+        $f = New-Fixture
+        [IO.File]::WriteAllText((Join-Path $f.Source 'Report~1.txt'), 'tilde-digit name')
+        $originalEntries = & $module { (Get-Command Get-RecoveryDirectoryEntries).ScriptBlock }
+        try {
+            & $module {
+                $script:RecoveryOriginalEntries = (Get-Command Get-RecoveryDirectoryEntries).ScriptBlock
+                function script:Get-RecoveryDirectoryEntries {
+                    param([string]$Path)
+                    if ($Path.EndsWith('\nested')) { throw (New-Object UnauthorizedAccessException 'Simulated access denied.') }
+                    & $script:RecoveryOriginalEntries $Path
+                }
+            }
+            $result = Invoke-PnwcVerifiedRecovery -Source $f.Source -Destination $f.Destination -RecordUnsupported
+            Assert-True ($result.ExcludedByReason.UnreadableDirectory -eq 1 -and $result.ExcludedByReason.UnsupportedName -eq 1) 'Directory/name exclusions were not recorded.'
+            Assert-True ([IO.Directory]::Exists((Join-Path $f.Destination 'nested')) -and -not [IO.File]::Exists((Join-Path $f.Destination 'nested\b.txt'))) 'Unreadable directory contents were claimed.'
+            & $module {
+                function script:Get-RecoveryDirectoryEntries {
+                    param([string]$Path)
+                    if ($Path.EndsWith('\nested')) { throw 'Simulated non-I/O failure.' }
+                    & $script:RecoveryOriginalEntries $Path
+                }
+            }
+            Assert-Throws { Invoke-PnwcVerifiedRecovery -Source $f.Source -Destination (Join-Path $f.Root 'second') -RecordUnsupported } 'non-I/O failure'
+        } finally { & $module { param($Body) Set-Item Function:script:Get-RecoveryDirectoryEntries $Body } $originalEntries }
+    }
+    Test-Case 'Record mode keeps limits as failures and counts exclusions toward MaxFiles' {
+        $f = New-Fixture
+        New-Item -ItemType Junction -Path (Join-Path $f.Source 'link') -Target (Join-Path $f.Source 'nested') | Out-Null
+        Assert-Throws { Invoke-PnwcVerifiedRecovery -Source $f.Source -Destination $f.Destination -RecordUnsupported -MaxFiles 3 } 'MaxFiles|limit'
+        Assert-True (-not [IO.Directory]::Exists($f.Destination)) 'Limit failure created destination.'
+    }
+    Test-Case 'Case envelope and CLI exit report Partial/10 for recorded exclusions' {
+        $f = New-Fixture
+        New-Item -ItemType Junction -Path (Join-Path $f.Source 'link') -Target (Join-Path $f.Source 'nested') | Out-Null
+        $caseRoot = Join-Path $f.Root 'cases'
+        $shell = (Get-Process -Id $PID).Path
+        $prior = $ErrorActionPreference
+        try {
+            $ErrorActionPreference = 'Continue'
+            $output = & $shell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File (Join-Path $repo 'Invoke-VerifiedRecovery.ps1') -Source $f.Source -Destination $f.Destination -CaseRoot $caseRoot -CaseId 'CASE-103' -RecordUnsupported 2>&1 | Out-String
+            $exit = $LASTEXITCODE
+        } finally { $ErrorActionPreference = $prior }
+        Assert-True ($exit -eq 10) "CLI exit was $exit, expected 10. $output"
+        $stage = @(Get-ChildItem -LiteralPath (Join-Path $caseRoot 'CASE-103\Results') -Filter '*.json' | ForEach-Object { [IO.File]::ReadAllText($_.FullName) | ConvertFrom-Json })
+        Assert-True ($stage.Count -eq 1 -and $stage[0].status -eq 'Partial' -and $stage[0].exitCode -eq 10 -and $stage[0].nativeExitCode -eq 10) 'Case envelope is not Partial/10.'
+        Assert-True ($stage[0].summary -match 'NOT recovered' -and $stage[0].details.Excluded -eq 1) 'Case summary hides the exclusion.'
+    }
 } finally {
     # Resolve and fence before recursive cleanup; all data is this test's own
     # ordinary disposable fixture (including its disposable junctions).

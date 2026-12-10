@@ -60,6 +60,41 @@ Render the case with `Export-PnwcCaseReport` from `toolkit/PNWC.Toolkit.psm1`.
 The [central operations manual](https://github.com/Pnwcomputers/PNWC-WinPE-Builder/blob/a410c1f909c858ebe45ba3afafed342d2aaf1aed/docs/OPERATIONS.md)
 describes the broader toolkit handoff.
 
+## Record-and-continue mode (`-RecordUnsupported`, 1.1.0)
+
+By default a single link, EFS item or unreadable file stops the whole run before
+the destination exists. Real Windows profiles contain legacy junctions such as
+`Application Data`, so the default refuses most whole-profile sources. The
+opt-in switch keeps every other guarantee and changes only what happens to
+these items inside the source tree:
+
+```powershell
+.\Invoke-VerifiedRecovery.ps1 -Source E:\Users\Client `
+  -Destination F:\Cases\CASE-101\Recovery\profile -CaseRoot F:\Cases -CaseId CASE-101 -RecordUnsupported
+```
+
+| Reason recorded | Item | What happens |
+| --- | --- | --- |
+| `ReparsePoint` | Junction, symlink or other reparse point | Not followed, not created at the destination |
+| `Encrypted` | EFS file or directory | Not opened or decrypted; an EFS directory's contents are not inventoried |
+| `Unreadable` | File whose open fails with an I/O or access error (for example locked or access denied) | Not copied |
+| `UnreadableDirectory` | Subdirectory whose listing fails with an I/O or access error | Created empty; its contents are not claimed |
+| `UnsupportedName` | Reserved, trailing dot/space or tilde-digit name | Not copied |
+
+The sorted exclusion list is pinned in `manifest.json` (`Inventory.Excluded`,
+`UnsupportedItems: Record`). If anything was recorded, the result is `Partial`,
+contract exit **10**, and the CLI exits **10**. A clean source still returns
+`Succeeded`/0. The receipt and case envelope carry the count, a per-reason
+tally and the first 200 entries. The manifest holds the complete list.
+
+Still failures in this mode: a link or EFS attribute on the source root or its
+ancestors, the reserved `.pnwc-recovery` name, missing items, any other error
+type, and the `MaxFiles`/`MaxDepth` limits. Exclusions count toward `MaxFiles`.
+Resume requires the same setting as the first run. An item that becomes
+readable, or stops being readable, changes the pinned inventory, so resume
+refuses. Keep that destination and start a new one to recover the remaining
+items. The mode does not retry, read around bad sectors, or bypass ACLs.
+
 ## Scope and remaining verification
 
 - This copies the unnamed data stream of readable ordinary files only. It does
