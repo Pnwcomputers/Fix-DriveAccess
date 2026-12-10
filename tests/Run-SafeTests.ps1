@@ -259,6 +259,45 @@ try {
         Assert-Equal 0 $result.Code 'Sibling destination exit'
         Assert-Equal 1 $result.State.NativeCalls.Count 'Sibling copy invocation'
     }
+    Test-Case 'Rescue rejects a nonempty destination without modifying existing data' {
+        $existing = Join-Path $script:Fixture 'existing-recovery'
+        New-Item -ItemType Directory -Path $existing | Out-Null
+        $file = Join-Path $existing 'customer.txt'
+        Set-Content -LiteralPath $file -Value 'preserve this file'
+        [System.IO.File]::SetAttributes($file, [System.IO.FileAttributes]::Hidden)
+        $result = Invoke-MainTest -Mode Rescue -Options @{ Destination = $existing }
+        Assert-Equal 1 $result.Code 'Populated destination exit'
+        Assert-Equal 0 $result.State.NativeCalls.Count 'No native copy'
+        Assert-Equal 0 @(Get-ChildItem -LiteralPath $result.Backup -Force).Count 'No run artefacts'
+        Assert-Equal 'preserve this file' (Get-Content -LiteralPath $file -Force) 'Existing file unchanged'
+        $preview = Invoke-MainTest -Mode Rescue -Options @{ Destination = $existing; DryRun = $true }
+        Assert-Equal 1 $preview.Code 'Populated dry-run destination exit'
+        Assert-Equal 0 $preview.State.NativeCalls.Count 'No native preview'
+    }
+    Test-Case 'Rescue rejects a destination containing an empty subdirectory' {
+        $existing = Join-Path $script:Fixture 'existing-directory'
+        New-Item -ItemType Directory -Path (Join-Path $existing 'empty-child') -Force | Out-Null
+        $result = Invoke-MainTest -Mode Rescue -Options @{ Destination = $existing }
+        Assert-Equal 1 $result.Code 'Populated directory exit'
+        Assert-Equal 0 $result.State.NativeCalls.Count 'No native copy'
+    }
+    Test-Case 'Rescue rejects a destination that is a file' {
+        $file = Join-Path $script:Fixture 'not-a-directory.txt'
+        Set-Content -LiteralPath $file -Value 'preserve this file'
+        $result = Invoke-MainTest -Mode Rescue -Options @{ Destination = $file }
+        Assert-Equal 1 $result.Code 'File destination exit'
+        Assert-Equal 0 $result.State.NativeCalls.Count 'No native copy'
+        Assert-Equal 'preserve this file' (Get-Content -LiteralPath $file) 'Existing file unchanged'
+    }
+    Test-Case 'Rescue destination guard refuses a volume root' {
+        . (Import-TestFunction 'Get-NormalizedFileSystemPath')
+        . (Import-TestFunction 'Assert-NoReparsePoint')
+        . (Import-TestFunction 'Assert-EmptyRescueDestination')
+        $rejected = $false
+        try { Assert-EmptyRescueDestination ([System.IO.Path]::GetPathRoot($script:Fixture)) }
+        catch { $rejected = $_.Exception.Message -match 'dedicated recovery folder' }
+        Assert-True $rejected 'Volume root must be rejected'
+    }
     Test-Case 'Logging inside the source is rejected before creating artefacts' {
         $insideSource = Join-Path $script:Target 'logs'
         $result = Invoke-MainTest -Mode Report -Options @{ BackupDir = $insideSource }
