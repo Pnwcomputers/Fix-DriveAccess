@@ -4,6 +4,29 @@ Originally prepared 2026-07-28; current-version review added 2026-12-09.
 Historical records below retain their original context and are not a claim
 that version 15 passed the old bench run.
 
+## December 10 coordinated toolkit follow-up
+
+The existing open PR branch was reviewed against main before this follow-up.
+The new readable-file recovery path is separate from legacy robocopy Rescue.
+See [verified recovery](VERIFIED-RECOVERY.md) for its complete scope and limits.
+
+Local disposable-fixture results for this revision:
+
+- 53/53 safe checks passed on Windows PowerShell 5.1.26100.5514 and
+  PowerShell 7.6.9. These supersede the pending v16 safe-suite status below.
+- 21/21 new verified-recovery checks passed on both hosts: real fixture file
+  copies and SHA-256 comparisons, simulated interruption after staging,
+  file-level resume, same-size/time corruption, source mutation, late target
+  creation, links/aliases, session lock, inventory bounds and shared case
+  success/failure envelopes plus HTML report inclusion.
+- 26/26 shared toolkit contract checks passed on both hosts. `git diff --check`
+  passed. The new production wrapper/module parse on both hosts.
+
+No ACL modification, drive repair tool, real hardware probe or customer drive
+operation was performed. Elevated legacy SelfTest, physical-drive recovery,
+ADK image creation, VM/physical WinPE boot, large-tree performance and power-loss
+durability remain unverified. These fixture results are not production readiness.
+
 ## Version 16 — destination safety (pending Windows validation)
 
 Microsoft's [robocopy reference](https://learn.microsoft.com/en-us/windows-server/administration/windows-commands/robocopy)

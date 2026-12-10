@@ -298,6 +298,9 @@ function Get-NormalizedFileSystemPath {
             if ($component -match '~[0-9]') {
                 try {
                     $name = (Get-Item -LiteralPath ([System.IO.Path]::Combine($expanded, $component)) -Force -ErrorAction Stop).Name
+                    if ($name -match '~[0-9]') {
+                        throw 'The existing alias did not resolve to an unambiguous long name.'
+                    }
                 } catch {
                     if ($_.CategoryInfo.Category -ne [System.Management.Automation.ErrorCategory]::ObjectNotFound) {
                         throw "Cannot normalize short path '$LiteralPath': $($_.Exception.Message). Use its full long spelling."

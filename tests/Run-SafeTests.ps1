@@ -423,6 +423,23 @@ try {
         Assert-True (Test-PathWithin -Candidate $newChild -Parent $longFixture) 'Mixed-spelling source containment'
         Assert-True (Test-PathWithin -Candidate $longChild -Parent $script:Fixture) 'Mixed-spelling output containment'
     }
+    Test-Case 'Unresolved short aliases fail closed rather than conceal overlap' {
+        . (Import-TestFunction 'Get-NormalizedFileSystemPath')
+        $aliasDirectory = Join-Path $script:Fixture ('alias-expansion-' + [guid]::NewGuid().ToString('N'))
+        [void][IO.Directory]::CreateDirectory($aliasDirectory)
+        $fileSystem = New-Object -ComObject Scripting.FileSystemObject
+        try { $short = $fileSystem.GetFolder($aliasDirectory).ShortPath }
+        finally { [void][Runtime.InteropServices.Marshal]::ReleaseComObject($fileSystem) }
+        Push-Location -LiteralPath $aliasDirectory
+        try { $long = (Get-Location).ProviderPath } finally { Pop-Location }
+        $normal = $null; $failure = $null
+        try { $normal = Get-NormalizedFileSystemPath $short } catch { $failure = $_ }
+        if ($failure) {
+            Assert-True ($failure.Exception.Message -match 'Cannot normalize short path') 'Missing fail-closed short-path diagnostic'
+        } else {
+            Assert-Equal $long $normal 'Resolved alias must have the full canonical spelling'
+        }
+    }
     Test-Case 'Device namespace paths and provider-prefixed variants are rejected' {
         . (Import-TestFunction 'Get-NormalizedFileSystemPath')
         foreach ($devicePath in @('\\?\C:\fixture', '\\.\C:\fixture', '//?/C:/fixture', '//./C:/fixture',
