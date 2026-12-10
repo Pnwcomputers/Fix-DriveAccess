@@ -257,6 +257,18 @@ function Invoke-PnwcVerifiedRecovery {
     }
     $lock = $null
     try {
+        $expectedMode = if ($RecordUnsupported) { 'Record' } else { 'Fail' }
+        if ($Resume) {
+            # Report a mode mismatch before a default-mode scan fails on an item
+            # the first run recorded. Read-only; the full checks follow below.
+            $earlyManifest = Join-Path (Join-Path $destinationPath '.pnwc-recovery') 'manifest.json'
+            Assert-RecoveryOrdinaryPath $earlyManifest
+            if ([IO.File]::Exists($earlyManifest)) {
+                $peek = [IO.File]::ReadAllText($earlyManifest) | ConvertFrom-Json -ErrorAction Stop
+                $peekMode = if ($peek.PSObject.Properties['UnsupportedItems']) { [string]$peek.UnsupportedItems } else { 'Fail' }
+                if ($peekMode -cne $expectedMode) { throw 'Recovery manifest mode does not match; resume with the same -RecordUnsupported setting as the first run.' }
+            }
+        }
         # Hash everything before creating a destination. Failure is never a
         # partial-success scan, including unreadable, linked or EFS source data.
         $inventory = Get-RecoveryInventory $sourcePath $MaxFiles $MaxDepth -RecordUnsupported:$RecordUnsupported
@@ -285,7 +297,7 @@ function Invoke-PnwcVerifiedRecovery {
             if ($manifest.SchemaVersion -ne 'pnwc-recovery/1' -or $manifest.Source -ine $sourcePath -or
                 $manifest.Destination -ine $destinationPath) { throw 'Recovery manifest identity does not match this invocation.' }
             $manifestMode = if ($manifest.PSObject.Properties['UnsupportedItems']) { [string]$manifest.UnsupportedItems } else { 'Fail' }
-            if ($manifestMode -cne $(if ($RecordUnsupported) { 'Record' } else { 'Fail' })) {
+            if ($manifestMode -cne $expectedMode) {
                 throw 'Recovery manifest mode does not match; resume with the same -RecordUnsupported setting as the first run.'
             }
             # Do not use manifest paths for writes. Compare the complete current
