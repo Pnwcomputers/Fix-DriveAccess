@@ -31,20 +31,22 @@
     ------------------------------------------------------------------------
     SAFETY PROPERTIES
     ------------------------------------------------------------------------
-      * No file content is ever read, written, deleted, moved, or renamed.
+      * Report/Repair/Restore do not change file contents. Rescue reads the
+        source and writes copies to the destination; SelfTest uses fixtures.
       * No filesystem repair. No chkdsk, no diskpart, no partition writes.
       * icacls /grant is used WITHOUT :r, which the documentation confirms
         ADDS to existing explicit permissions rather than replacing them.
       * /reset, /remove, /deny and /setintegritylevel are never used.
       * Refuses to run on the system drive.
-      * Every ACL is exported before modification, and each directory whose
-        owner is changed has its pre-change SDDL recorded verbatim.
+      * Readable ACLs are exported before modification. Original owners and
+        SDDL are recorded when readable; missing observations stay explicit.
       * File count and byte total are captured before and after. A decrease
         is reported as a failure.
       * -Mode SelfTest builds a disposable folder that reproduces the fault,
         runs the whole repair against it, and proves the safeguards work -
         so you can verify behaviour BEFORE touching client hardware.
-      * -DryRun prints every command it would run and executes nothing.
+      * -DryRun writes diagnostics and previews native changes; Rescue runs
+        robocopy /L. -WhatIf exits before probes, logs or native tools.
       * Before and after ANY procedure, the path, owner, full SDDL and
         attributes of every readable item are written to CSV, and a
         CHANGE-REPORT.txt diffs them. Items that became unreadable are
@@ -111,7 +113,9 @@
     descriptors preserved for evidentiary or audit reasons.
 
 .PARAMETER DryRun
-    Valid with -Mode Repair. Prints every command that would run, runs none.
+    Repair/Restore print native commands without executing them. Rescue runs
+    robocopy /L (list only). Diagnostic logs and temporary probes still run.
+    Use -WhatIf for an action preview without probes or run artefacts.
 
 .PARAMETER BackupDir
     Where backups, manifests and the log go.
@@ -167,6 +171,7 @@ param(
     [ValidateSet('Report', 'Rescue', 'Repair', 'Restore', 'SelfTest')]
     [string]$Mode = 'Report',
 
+    # Rescue accepts only a new or empty dedicated destination folder.
     [string]$Destination,
 
     [switch]$CopySecurity,
@@ -216,7 +221,7 @@ if ($Force -and -not $PSBoundParameters.ContainsKey('Confirm')) {
 # Bumped on every functional change. Printed at the start of every run so you
 # can always tell which build actually executed. If the banner does not match
 # the version you think you are running, you are running a stale copy.
-$script:ScriptVersion = '14 (2026-07-28) - event-log errors attributed to the correct disk'
+$script:ScriptVersion = '16 (2026-12-10) - protected recovery destinations'
 
 # ============================================================ output helpers =
 
@@ -235,7 +240,8 @@ function Write-Log {
         default { Write-Host $line }
     }
     if ($script:LogFile) {
-        try { Add-Content -LiteralPath $script:LogFile -Value $line -Encoding UTF8 } catch { }
+        try { Add-Content -LiteralPath $script:LogFile -Value $line -Encoding UTF8 }
+        catch { throw "Cannot write run log '$script:LogFile': $($_.Exception.Message)" }
     }
 }
 
@@ -255,6 +261,115 @@ function Test-Elevated {
 
 # ================================================================ execution ==
 
+function ConvertTo-NativeArgument {
+    # Encode raw argv values for Windows PowerShell 5.1, whose .NET Framework
+    # ProcessStartInfo lacks ArgumentList. Do not pass pre-quoted fragments.
+    param([AllowEmptyString()][string]$Argument)
+    if ($Argument.Length -gt 0 -and $Argument -notmatch '[\s"]') { return $Argument }
+    $escaped = [regex]::Replace($Argument, '(\\*)"', '$1$1\"')
+    $escaped = [regex]::Replace($escaped, '(\\+)$', '$1$1')
+    return '"' + $escaped + '"'
+}
+
+function Get-NormalizedFileSystemPath {
+    param([Parameter(Mandatory)][string]$LiteralPath)
+    $pathText = $LiteralPath.Replace('/', '\')
+    if ($pathText.StartsWith('\\?\') -or $pathText.StartsWith('\\.\')) {
+        throw 'Device namespace paths are unsupported. Use a normal drive-letter or UNC path.'
+    }
+    $provider = $null; $drive = $null
+    $full = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath(
+        $LiteralPath, [ref]$provider, [ref]$drive)
+    if ($provider.Name -ne 'FileSystem') { throw "A filesystem path is required: $LiteralPath" }
+    if ($full.StartsWith('\\?\') -or $full.StartsWith('\\.\')) {
+        throw 'Device namespace paths are unsupported. Use a normal drive-letter or UNC path.'
+    }
+    $full = [System.IO.Path]::GetFullPath($full).TrimEnd('\')
+    if ($full -match '^[A-Za-z]:$') { $full += '\' }
+    # Expand existing 8.3 aliases before comparing paths. TEMP commonly uses
+    # a short user name, and mixed short/long spelling must not hide overlap.
+    if ($full -match '~[0-9]') {
+        # Get-Item expands an alias in the leaf name, but not its ancestors.
+        # Resolve each such component without following away link metadata.
+        $expanded = [System.IO.Path]::GetPathRoot($full)
+        $components = $full.Substring($expanded.Length).Split('\')
+        foreach ($component in $components) {
+            $name = $component
+            if ($component -match '~[0-9]') {
+                try {
+                    $name = (Get-Item -LiteralPath ([System.IO.Path]::Combine($expanded, $component)) -Force -ErrorAction Stop).Name
+                } catch {
+                    if ($_.CategoryInfo.Category -ne [System.Management.Automation.ErrorCategory]::ObjectNotFound) {
+                        throw "Cannot normalize short path '$LiteralPath': $($_.Exception.Message). Use its full long spelling."
+                    }
+                }
+            }
+            $expanded = [System.IO.Path]::Combine($expanded, $name)
+        }
+        $full = $expanded
+    }
+    return $full
+}
+
+function Test-PathWithin {
+    param([string]$Candidate, [string]$Parent)
+    $candidateFull = Get-NormalizedFileSystemPath $Candidate
+    $parentFull = Get-NormalizedFileSystemPath $Parent
+    return $candidateFull.Equals($parentFull, [StringComparison]::OrdinalIgnoreCase) -or
+        $candidateFull.StartsWith($parentFull.TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase)
+}
+
+function Assert-NoReparsePoint {
+    # Lexical containment alone cannot protect against links in ancestors.
+    param([Parameter(Mandatory)][string]$LiteralPath)
+    $current = Get-NormalizedFileSystemPath $LiteralPath
+    $filesystemRoot = [System.IO.Path]::GetPathRoot($current).TrimEnd('\')
+    while ($current) {
+        try {
+            $attributes = [System.IO.File]::GetAttributes($current)
+            if (($attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+                throw "Reparse-point path is not supported: $current. Select its physical location explicitly."
+            }
+        } catch {
+            $cause = $_.Exception.GetBaseException()
+            if ($cause -isnot [System.IO.FileNotFoundException] -and
+                $cause -isnot [System.IO.DirectoryNotFoundException]) { throw }
+        }
+        if ($current.TrimEnd('\').Equals($filesystemRoot, [StringComparison]::OrdinalIgnoreCase)) { break }
+        $current = [System.IO.Path]::GetDirectoryName($current)
+    }
+}
+
+function Assert-EmptyRescueDestination {
+    # Fail closed on unreadable destinations; never mistake denied enumeration
+    # for an empty folder. A missing folder is valid.
+    param([Parameter(Mandatory)][string]$LiteralPath)
+    Assert-NoReparsePoint $LiteralPath
+    $root = [System.IO.Path]::GetPathRoot($LiteralPath)
+    if ($LiteralPath.TrimEnd('\').Equals($root.TrimEnd('\'), [StringComparison]::OrdinalIgnoreCase)) {
+        throw 'Rescue requires a dedicated recovery folder, not a volume or share root.'
+    }
+    try {
+        $attributes = [System.IO.File]::GetAttributes($LiteralPath)
+    } catch {
+        $cause = $_.Exception.GetBaseException()
+        if ($cause -is [System.IO.FileNotFoundException] -or
+            $cause -is [System.IO.DirectoryNotFoundException]) { return }
+        throw
+    }
+    if (($attributes -band [System.IO.FileAttributes]::Directory) -eq 0) {
+        throw "Rescue destination is not a directory: $LiteralPath"
+    }
+    $entries = [System.IO.Directory]::EnumerateFileSystemEntries($LiteralPath).GetEnumerator()
+    try {
+        if ($entries.MoveNext()) {
+            throw "Rescue destination is not empty: $LiteralPath. Select a new recovery folder to preserve existing data."
+        }
+    } finally {
+        $entries.Dispose()
+    }
+}
+
 function Invoke-Native {
     <#
         Runs a console tool.
@@ -267,13 +382,13 @@ function Invoke-Native {
     #>
     param(
         [Parameter(Mandatory)][string]$Exe,
-        [Parameter(Mandatory)][string[]]$Arguments,
+        [Parameter(Mandatory)][AllowEmptyString()][string[]]$Arguments,
         [switch]$Quiet,
         [switch]$AlwaysRun   # used by SelfTest setup, ignores -DryRun
     )
 
-    $display = "{0} {1}" -f $Exe, (($Arguments | ForEach-Object {
-                if ($_ -match '\s') { '"' + $_ + '"' } else { $_ } }) -join ' ')
+    $argumentLine = ($Arguments | ForEach-Object { ConvertTo-NativeArgument $_ }) -join ' '
+    $display = "{0} {1}" -f $Exe, $argumentLine
 
     if ($script:DryRun -and -not $AlwaysRun) {
         Write-Log "WOULD RUN: $display" 'DRY'
@@ -283,27 +398,25 @@ function Invoke-Native {
 
     $psi = New-Object System.Diagnostics.ProcessStartInfo
     $psi.FileName = $Exe
-    $psi.Arguments = ($Arguments | ForEach-Object {
-            $a = $_
-            if ($a -match '\s' -and $a -notmatch '^".*"$') {
-                # A run of backslashes immediately before a closing quote is
-                # consumed by the command-line parser. Double it.
-                if ($a -match '(\\+)$') { $a = $a + $Matches[1] }
-                '"' + $a + '"'
-            } else { $a }
-        }) -join ' '
+    $psi.Arguments = $argumentLine
     $psi.UseShellExecute = $false
     $psi.RedirectStandardOutput = $true
     $psi.RedirectStandardError = $true
     $psi.CreateNoWindow = $true
 
-    $proc = [System.Diagnostics.Process]::Start($psi)
-    $errTask = $proc.StandardError.ReadToEndAsync()
-
+    # Open the log before launching a tool that may change permissions.
+    $writer = $null
+    $proc = New-Object System.Diagnostics.Process
+    $proc.StartInfo = $psi
     $lineCount = 0
     $summary = $null
-    $writer = New-Object System.IO.StreamWriter($script:LogFile, $true)
+    $started = $false
     try {
+        if (-not $script:LogFile) { throw 'No run log has been configured.' }
+        $writer = New-Object System.IO.StreamWriter($script:LogFile, $true, (New-Object System.Text.UTF8Encoding($false)))
+        $started = $proc.Start()
+        if (-not $started) { throw 'The process did not start.' }
+        $errTask = $proc.StandardError.ReadToEndAsync()
         while ($null -ne ($line = $proc.StandardOutput.ReadLine())) {
             $writer.WriteLine($line)
             $lineCount++
@@ -312,14 +425,24 @@ function Invoke-Native {
                 Write-Host ("      ... {0:N0} items" -f $lineCount) -ForegroundColor DarkGray
             }
         }
-    } finally { $writer.Flush(); $writer.Dispose() }
-
-    $proc.WaitForExit()
-    $stderr = $errTask.Result
-    if ($stderr) { Add-Content -LiteralPath $script:LogFile -Value $stderr -Encoding UTF8 }
+        $proc.WaitForExit()
+        $stderr = $errTask.GetAwaiter().GetResult()
+        if ($stderr) { $writer.WriteLine($stderr) }
+        $exitCode = $proc.ExitCode
+        $writer.Flush()
+    } catch {
+        # Stop only our own child if logging/streaming fails mid-run.
+        if ($started) {
+            try { if (-not $proc.HasExited) { $proc.Kill(); $proc.WaitForExit() } } catch { }
+        }
+        throw "Could not run or log '$Exe': $($_.Exception.Message). See run log: $script:LogFile"
+    } finally {
+        if ($writer) { $writer.Dispose() }
+        $proc.Dispose()
+    }
     if ($summary -and -not $Quiet) { Write-Log $summary.Trim() 'INFO' }
-
-    return $proc.ExitCode
+    Write-Log "$Exe exit code: $exitCode" 'INFO'
+    return $exitCode
 }
 
 # ================================================================= scanning ==
@@ -372,19 +495,51 @@ function Get-DeniedPaths {
         It now probes each directory directly through System.IO, which throws
         UnauthorizedAccessException deterministically and does not depend on
         PowerShell's error plumbing. Breadth-first with an explicit queue, so
-        one unreadable folder never aborts the walk.
+        one unreadable folder never aborts the walk. Non-access failures and
+        intentionally skipped reparse points are retained in ScanIssues;
+        zero denied paths alone must not be treated as a complete scan.
     #>
     param([string]$Root, [int]$MaxDepth)
 
     $denied = New-Object System.Collections.Generic.List[string]
-    $tooLong = New-Object System.Collections.Generic.List[string]
+    $script:ScanIssues = New-Object System.Collections.Generic.List[psobject]
     $queue = New-Object System.Collections.Generic.Queue[object]
     $queue.Enqueue([pscustomobject]@{ Path = $Root; Level = 0 })
+
+    function Add-ScanIssue {
+        param([string]$ItemPath, [string]$Operation, $ErrorRecord)
+        # .NET calls are wrapped by PowerShell. Preserve the actual IO error
+        # (including PathTooLongException), rather than the wrapper's type.
+        $cause = $ErrorRecord.Exception.GetBaseException()
+        $script:ScanIssues.Add([pscustomobject]@{
+                Path = $ItemPath; Operation = $Operation; Kind = 'Error'
+                ErrorType = $cause.GetType().FullName; Message = $cause.Message
+            })
+    }
 
     while ($queue.Count -gt 0) {
         $cur = $queue.Dequeue()
         $p = $cur.Path
         $subDirs = $null
+
+        # Directory.GetDirectories follows junctions and symbolic links. Do
+        # not cross the source boundary (or walk a cycle) through one. Check
+        # every queued path, including the scan root, before enumerating it.
+        try {
+            $attrs = [System.IO.File]::GetAttributes($p)
+        } catch {
+            if (Test-IsAccessDenied $_) {
+                if (-not $denied.Contains($p)) { $denied.Add($p) }
+            } else { Add-ScanIssue -ItemPath $p -Operation 'GetAttributes' -ErrorRecord $_ }
+            continue
+        }
+        if (($attrs -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+            $script:ScanIssues.Add([pscustomobject]@{
+                    Path = $p; Operation = 'Traverse'; Kind = 'ReparsePoint'
+                    ErrorType = ''; Message = 'Reparse point skipped; target was not scanned.'
+                })
+            continue
+        }
 
         # Can we list this directory's subdirectories?
         # NOTE: generic catch + Test-IsAccessDenied, never a typed catch.
@@ -395,9 +550,7 @@ function Get-DeniedPaths {
         } catch {
             if (Test-IsAccessDenied $_) {
                 if (-not $denied.Contains($p)) { $denied.Add($p) }
-            } elseif ($_.Exception.GetType().Name -match 'PathTooLong') {
-                $tooLong.Add($p)
-            }
+            } else { Add-ScanIssue -ItemPath $p -Operation 'GetDirectories' -ErrorRecord $_ }
             continue
         }
 
@@ -408,7 +561,7 @@ function Get-DeniedPaths {
             if (Test-IsAccessDenied $_) {
                 if (-not $denied.Contains($p)) { $denied.Add($p) }
                 continue
-            }
+            } else { Add-ScanIssue -ItemPath $p -Operation 'GetFiles' -ErrorRecord $_ }
         }
 
         if ($cur.Level -lt $MaxDepth) {
@@ -418,8 +571,14 @@ function Get-DeniedPaths {
         }
     }
 
-    if ($tooLong.Count -gt 0 -and $script:LogFile) {
-        Write-Log "$($tooLong.Count) path(s) exceeded the maximum length and could not be scanned." 'WARN'
+    if ($script:ScanIssues.Count -gt 0) {
+        Write-Log "Scan incomplete: $($script:ScanIssues.Count) error(s) or skipped reparse point(s)." 'WARN'
+        foreach ($issue in ($script:ScanIssues | Select-Object -First 25)) {
+            Write-Log "  $($issue.Path) [$($issue.Operation)]: $($issue.Message)" 'WARN'
+        }
+        if ($script:ScanIssues.Count -gt 25) {
+            Write-Log '  Further issues are available in the ScanIssues collection.' 'WARN'
+        }
     }
 
     # Comma stops PowerShell unrolling the list, so .Count is meaningful at 0 and 1.
@@ -691,6 +850,7 @@ function Compare-PermissionSnapshots {
     $appeared = @($after.Keys | Where-Object { -not $before.ContainsKey($_) })
     $ownerChanged = New-Object System.Collections.Generic.List[string]
     $sddlChanged = New-Object System.Collections.Generic.List[string]
+    $attributesChanged = New-Object System.Collections.Generic.List[string]
 
     foreach ($p in $before.Keys) {
         if (-not $after.ContainsKey($p)) { continue }
@@ -699,6 +859,9 @@ function Compare-PermissionSnapshots {
         }
         if ($before[$p].Sddl -ne $after[$p].Sddl) {
             $sddlChanged.Add("  $p`r`n      was: $($before[$p].Sddl)`r`n      now: $($after[$p].Sddl)")
+        }
+        if ($before[$p].Attributes -ne $after[$p].Attributes) {
+            $attributesChanged.Add("  $p`r`n      was: $($before[$p].Attributes)`r`n      now: $($after[$p].Attributes)")
         }
     }
 
@@ -709,6 +872,7 @@ function Compare-PermissionSnapshots {
     $lines.Add("  Items newly visible       : $($appeared.Count)   (expected: unlocked folders)")
     $lines.Add("  Owner changed             : $($ownerChanged.Count)")
     $lines.Add("  Permissions (SDDL) changed: $($sddlChanged.Count)")
+    $lines.Add("  Attributes changed        : $($attributesChanged.Count)")
     $lines.Add("")
 
     if ($vanished.Count -gt 0) {
@@ -722,6 +886,9 @@ function Compare-PermissionSnapshots {
     if ($sddlChanged.Count -gt 0) {
         $lines.Add("PERMISSION CHANGES"); $sddlChanged | ForEach-Object { $lines.Add($_) }; $lines.Add("")
     }
+    if ($attributesChanged.Count -gt 0) {
+        $lines.Add("ATTRIBUTE CHANGES"); $attributesChanged | ForEach-Object { $lines.Add($_) }; $lines.Add("")
+    }
     if ($appeared.Count -gt 0) {
         $lines.Add("NEWLY VISIBLE ITEMS (first 200)")
         $appeared | Select-Object -First 200 | ForEach-Object { $lines.Add("  $_") }
@@ -733,6 +900,7 @@ function Compare-PermissionSnapshots {
     return [pscustomobject]@{
         Vanished = $vanished.Count; Appeared = $appeared.Count
         OwnerChanged = $ownerChanged.Count; SddlChanged = $sddlChanged.Count
+        AttributesChanged = $attributesChanged.Count
     }
 }
 
@@ -901,7 +1069,7 @@ function Invoke-SelfTest {
     Write-Log "Script version : $script:ScriptVersion" 'STEP'
     Write-Log "Running from   : $PSCommandPath" 'STEP'
 
-    $root   = Join-Path $env:TEMP ("FixDriveAccess_SelfTest_" + (Get-Date -Format 'yyyyMMdd_HHmmss'))
+    $root   = Join-Path $env:TEMP ("FixDriveAccess_SelfTest_" + [guid]::NewGuid().ToString('N'))
     $locked = Join-Path $root 'LockedFolder'
     $nested = Join-Path $locked 'Nested'
     $open   = Join-Path $root 'OpenFolder'
@@ -1210,7 +1378,8 @@ function Invoke-SelfTest {
             try { $sddlBefore[$d] = (Get-Acl -LiteralPath $d).Sddl } catch { $sddlBefore[$d] = '(unreadable)' }
         }
 
-        $out = Invoke-Child -Tag 'report' -ScriptArgs ($common + @{ Path = $root; Mode = 'Report' })
+        $out = Invoke-Child -Tag 'report' -ScriptArgs ($common + @{
+                Path = $root; Mode = 'Report'; BackupDir = (Join-Path $BackupDir 'report') })
         $ranReport = ($out -match 'READ-ONLY ASSESSMENT')
 
         $unchanged = $true
@@ -1226,7 +1395,8 @@ function Invoke-SelfTest {
 
         # ---- 3. DryRun must not change anything ----
         $out = Invoke-Child -Tag 'dryrun' -ScriptArgs ($common + @{
-                Path = $root; Mode = 'Repair'; DryRun = $true; Force = $true })
+                Path = $root; Mode = 'Repair'; DryRun = $true; Force = $true
+                BackupDir = (Join-Path $BackupDir 'dryrun') })
         $ranDry = ($out -match 'DRY RUN')
         $stillDenied = Get-DeniedPaths -Root $root -MaxDepth 6
         if ($ranDry) {
@@ -1237,8 +1407,8 @@ function Invoke-SelfTest {
         }
 
         # ---- 4. Rescue: recover the data without touching the source ----
-        $rescueDest = Join-Path $env:TEMP ("FixDriveAccess_RescueOut_" + (Get-Date -Format 'HHmmss'))
-        $rescueBd = Join-Path $root '_rescue'
+        $rescueDest = Join-Path $env:TEMP ("FixDriveAccess_RescueOut_" + [guid]::NewGuid().ToString('N'))
+        $rescueBd = Join-Path $BackupDir 'rescue'
         $sddlLockedBefore = Get-SddlOrPlaceholder -ItemPath $locked
 
         Invoke-Child -Tag 'rescue' -ScriptArgs ($common + @{
@@ -1260,7 +1430,7 @@ function Invoke-SelfTest {
         Remove-Item -LiteralPath $rescueDest -Recurse -Force -ErrorAction SilentlyContinue
 
         # ---- 5. Repair ----
-        $bd = Join-Path $root '_repair'
+        $bd = Join-Path $BackupDir 'repair'
         Invoke-Child -Tag 'repair' -ScriptArgs ($common + @{
                 Path = $root; Mode = 'Repair'; Force = $true; BackupDir = $bd }) | Out-Null
 
@@ -1294,7 +1464,8 @@ function Invoke-SelfTest {
         if ($okBackup) {
             Invoke-Child -Tag 'restore' -ScriptArgs @{
                 Path = $root; Mode = 'Restore'; RestoreFrom = $aclFile
-                Force = $true; AllowSystemDriveForTesting = $true } | Out-Null
+                Force = $true; AllowSystemDriveForTesting = $true
+                BackupDir = (Join-Path $BackupDir 'restore') } | Out-Null
             $restoredDenied = Get-DeniedPaths -Root $root -MaxDepth 6
             Add-Result 'Restore re-applies the saved DACLs' ($restoredDenied.Count -ge 1) `
                 "access became restricted again ($($restoredDenied.Count) denied) - proves the backup is real"
@@ -1329,8 +1500,8 @@ function Invoke-SelfTest {
         # fenced to %TEMP%. If that assertion ever fails, delete nothing.
         $safeToClean = $false
         try {
-            $safeToClean = ([System.IO.Path]::GetFullPath($root)).StartsWith(
-                [System.IO.Path]::GetFullPath($env:TEMP), [StringComparison]::OrdinalIgnoreCase)
+            $safeToClean = (Test-PathWithin -Candidate $root -Parent $env:TEMP) -and
+                -not $root.Equals((Get-NormalizedFileSystemPath $env:TEMP), [StringComparison]::OrdinalIgnoreCase)
         } catch { }
 
         if (-not $safeToClean) {
@@ -1444,7 +1615,11 @@ if (-not (Test-Elevated)) {
 
 # SelfTest needs a log file but no target drive.
 if ($Mode -eq 'SelfTest') {
-    $BackupDir = Join-Path $env:TEMP ("FixDriveAccess_SelfTestLog_" + (Get-Date -Format 'yyyyMMdd_HHmmss'))
+    if ($WhatIfPreference) {
+        [void]$PSCmdlet.ShouldProcess($env:TEMP, 'Create and run the disposable ACL self-test fixture')
+        exit 0
+    }
+    $BackupDir = Join-Path $env:TEMP ("FixDriveAccess_SelfTestLog_" + [guid]::NewGuid().ToString('N'))
     New-Item -ItemType Directory -Path $BackupDir -Force | Out-Null
     $script:LogFile = Join-Path $BackupDir 'selftest.log'
     "=== SelfTest $(Get-Date) ===" | Out-File -LiteralPath $script:LogFile -Encoding UTF8
@@ -1456,14 +1631,20 @@ if (-not $Path) {
     exit 1
 }
 
-try { $Target = (Resolve-Path -LiteralPath $Path -ErrorAction Stop).ProviderPath }
-catch { Write-Host "ERROR: Path not found: $Path" -ForegroundColor Red; exit 1 }
-
-$Target = $Target.TrimEnd('\')
-if ($Target -match '^[A-Za-z]:$') { $Target = "$Target\" }
+try {
+    $Target = Get-NormalizedFileSystemPath $Path
+    Assert-NoReparsePoint $Target
+    if (-not (Get-Item -LiteralPath $Target -Force -ErrorAction Stop).PSIsContainer) {
+        throw 'The source must be a directory or drive root.'
+    }
+} catch { Write-Host "ERROR: Invalid source '$Path': $($_.Exception.Message)" -ForegroundColor Red; exit 1 }
 
 $DriveLetter = $null
 if ($Target -match '^([A-Za-z]):') { $DriveLetter = $Matches[1].ToUpper() }
+if (-not $DriveLetter -and $Mode -in @('Repair', 'Restore')) {
+    Write-Host 'ERROR: Repair and Restore require a local drive-letter source for the system-drive guard.' -ForegroundColor Red
+    exit 1
+}
 
 $sysLetter = ($env:SystemDrive -replace '[:\\]', '').ToUpper()
 if ($DriveLetter -and $DriveLetter -eq $sysLetter) {
@@ -1473,8 +1654,8 @@ if ($DriveLetter -and $DriveLetter -eq $sysLetter) {
     # does not unlock C:\, C:\Users, or any other location on the system drive.
     $underTemp = $false
     try {
-        $underTemp = ([System.IO.Path]::GetFullPath($Target)).StartsWith(
-            [System.IO.Path]::GetFullPath($env:TEMP), [StringComparison]::OrdinalIgnoreCase)
+        $underTemp = (Test-PathWithin -Candidate $Target -Parent $env:TEMP) -and
+            -not $Target.Equals((Get-NormalizedFileSystemPath $env:TEMP), [StringComparison]::OrdinalIgnoreCase)
     } catch { }
 
     if ($AllowSystemDriveForTesting -and $underTemp) {
@@ -1494,10 +1675,75 @@ try {
     if ($vv.FileSystemLabel) { $volLabel = ($vv.FileSystemLabel -replace '[^\w\-]', '_') }
 } catch { }
 
+if ($WhatIfPreference) {
+    # This must precede log creation, diagnostic ACL probes and snapshots.
+    # In particular, Rescue's native /L preview is reserved for -DryRun;
+    # PowerShell -WhatIf never launches a child process.
+    $previewTarget = $Target
+    $previewAction = 'Repair access (backup first)'
+    if ($Mode -eq 'Rescue') {
+        if (-not $Destination) {
+            Write-Host 'ERROR: -Destination is required for Rescue mode.' -ForegroundColor Red
+            exit 1
+        }
+        $previewTarget = $Destination
+        $previewAction = "Rescue files from $Target"
+    } elseif ($Mode -eq 'Restore') {
+        if (-not $RestoreFrom -or -not (Test-Path -LiteralPath $RestoreFrom)) {
+            Write-Host 'ERROR: -RestoreFrom must name an existing permission backup.' -ForegroundColor Red
+            exit 1
+        }
+        $previewAction = "Restore saved DACLs from $RestoreFrom"
+    } elseif ($Mode -eq 'Report') {
+        $previewAction = 'Assess directory access and write diagnostic artefacts'
+    }
+    [void]$PSCmdlet.ShouldProcess($previewTarget, $previewAction)
+    exit 0
+}
+
 if (-not $BackupDir) {
     $BackupDir = Join-Path ([Environment]::GetFolderPath('Desktop')) `
-    ("DriveAccessBackups\{0}_{1}" -f $volLabel, (Get-Date -Format 'yyyyMMdd_HHmmss'))
+    ("DriveAccessBackups\{0}_{1}_{2}" -f $volLabel, (Get-Date -Format 'yyyyMMdd_HHmmss'),
+        ([guid]::NewGuid().ToString('N').Substring(0, 8)))
 }
+try {
+    $BackupDir = Get-NormalizedFileSystemPath $BackupDir
+    Assert-NoReparsePoint $BackupDir
+    if (Test-PathWithin -Candidate $BackupDir -Parent $Target) {
+        throw 'BackupDir must be outside the source so logging cannot modify client data.'
+    }
+    # Never truncate the input ACL backup when Restore reuses a previous run's
+    # output folder. Each run must retain its own independent artefacts.
+    foreach ($name in @('run.log', 'permissions.acl', 'owner-changes.csv', 'CHANGE-REPORT.txt',
+            'permissions-BEFORE.csv', 'permissions-AFTER.csv',
+            'source-permissions-BEFORE.csv', 'source-permissions-AFTER.csv')) {
+        if (Test-Path -LiteralPath (Join-Path $BackupDir $name)) {
+            throw "BackupDir already contains '$name'. Choose a fresh run folder."
+        }
+    }
+    if ($Mode -eq 'Rescue') {
+        if (-not $Destination) { throw '-Destination is required for Rescue mode.' }
+        $Destination = Get-NormalizedFileSystemPath $Destination
+        Assert-NoReparsePoint $Destination
+        if ((Test-PathWithin -Candidate $Destination -Parent $Target) -or
+            (Test-PathWithin -Candidate $Target -Parent $Destination)) {
+            throw 'Source and destination must not overlap. Choose a separate recovery folder.'
+        }
+        if ((Test-PathWithin -Candidate $BackupDir -Parent $Destination) -or
+            (Test-PathWithin -Candidate $Destination -Parent $BackupDir)) {
+            throw 'BackupDir and Destination must not overlap. Keep logs separate from recovered files.'
+        }
+        Assert-EmptyRescueDestination $Destination
+    }
+    if ($Mode -eq 'Restore') {
+        if (-not $RestoreFrom) { throw '-RestoreFrom is required for Restore mode.' }
+        $RestoreFrom = Get-NormalizedFileSystemPath $RestoreFrom
+        Assert-NoReparsePoint $RestoreFrom
+        if (-not (Test-Path -LiteralPath $RestoreFrom -PathType Leaf)) {
+            throw "ACL backup file not found: $RestoreFrom"
+        }
+    }
+} catch { Write-Host "ERROR: $($_.Exception.Message)" -ForegroundColor Red; exit 1 }
 New-Item -ItemType Directory -Path $BackupDir -Force | Out-Null
 
 $script:LogFile = Join-Path $BackupDir 'run.log'
@@ -1524,15 +1770,20 @@ if ($Mode -eq 'Restore') {
     Write-Log "icacls /restore re-applies DACLs only. Ownership is not reverted -" 'WARN'
     Write-Log "see owner-changes.csv in the backup folder for the original owners." 'WARN'
 
-    if (-not $Force -and (Read-Host "Type YES to restore") -ne 'YES') {
-        Write-Log "Aborted." 'FAIL'; exit 1
+    if (-not $script:DryRun) {
+        if (-not $PSCmdlet.ShouldProcess($Target, "Restore saved DACLs from $RestoreFrom")) {
+            Write-Log "Restore was not performed." 'INFO'; exit 0
+        }
+        if (-not $Force -and (Read-Host "Type YES to restore") -ne 'YES') {
+            Write-Log "Aborted." 'FAIL'; exit 1
+        }
     }
 
     # Verified against MS docs: /save is taken on "<dir>\*" and /restore is
     # applied to "<dir>" - the parent of the relative entries in the file.
     $rc = Invoke-Native -Exe 'icacls.exe' -Arguments @($Target, '/restore', $RestoreFrom, '/C')
     if ($rc -eq 0) { Write-Log "DACLs restored." 'OK' } else { Write-Log "icacls returned $rc - see log." 'WARN' }
-    exit 0
+    exit $(if ($rc -eq 0) { 0 } else { 1 })
 }
 
 # ============================================================ REPORT PHASE ===
@@ -1601,7 +1852,19 @@ if ($aclEnf.Enforced) {
 
 Write-Log "Scanning for folders that deny access (read-only)..." 'STEP'
 $denied = Get-DeniedPaths -Root $Target -MaxDepth $Depth
-if ($denied.Count -eq 0) { Write-Log "Nothing denies access at depth $Depth." 'OK' }
+$preflightScanIssues = @($script:ScanIssues | ForEach-Object { $_ })
+$preflightScanErrors = @($preflightScanIssues | Where-Object { $_.Kind -eq 'Error' }).Count
+foreach ($issue in $preflightScanIssues) {
+    Write-Log "Scan $($issue.Kind): $($issue.Path) - $($issue.Message)" 'WARN'
+}
+if ($preflightScanErrors -gt 0) {
+    Write-Log "The access scan is incomplete. Unreadable locations cannot be treated as accessible." 'FAIL'
+}
+if ($denied.Count -eq 0 -and $preflightScanIssues.Count -eq 0) {
+    Write-Log "Nothing denies access at depth $Depth." 'OK'
+} elseif ($denied.Count -eq 0) {
+    Write-Log "No access denials were observed in scanned directories; see the excluded or unreadable locations above." 'WARN'
+}
 else {
     Write-Log "$($denied.Count) location(s) deny access:" 'WARN'
     $denied | Select-Object -First 25 | ForEach-Object { Write-Log "    $_" 'WARN' }
@@ -1633,18 +1896,22 @@ if ($Mode -eq 'Report') {
         Write-Log "" 'INFO'
         Write-Log "Only if the original drive itself must be fixed in place, preview with:" 'STEP'
         Write-Log "    .\Fix-DriveAccess.ps1 -Path '$Target' -Mode Repair -DryRun" 'STEP'
+    } elseif ($preflightScanErrors -gt 0) {
+        Write-Log "The access scan was incomplete. Resolve the scan errors before deciding whether repair is needed." 'FAIL'
+    } elseif ($preflightScanIssues.Count -gt 0) {
+        Write-Log "Reparse points were excluded from the scan. This result does not assess their targets." 'WARN'
     } elseif (-not $aclEnf.Enforced) {
         Write-Log "The scan found nothing - but see the warning above. This account" 'FAIL'
         Write-Log "bypasses file permissions, so a clean result here is NOT evidence" 'FAIL'
         Write-Log "that the drive is fine. This drive has NOT been cleared." 'FAIL'
         Write-Log "Re-scan from a normal account, or just use -Mode Rescue." 'WARN'
     } else {
-        Write-Log "No permission repair needed. If files still will not open, the cause is" 'OK'
-        Write-Log "not ACLs - check read-only attributes, EFS encryption, or run" 'OK'
-        Write-Log "'chkdsk ${DriveLetter}: /scan' which is read-only and safe." 'OK'
+        Write-Log "No directory-listing denials were observed within the scan depth." 'OK'
+        Write-Log "Individual file access is not tested. File ACLs, EFS encryption," 'INFO'
+        Write-Log "attributes, locks or hardware faults can still prevent files opening." 'INFO'
     }
     Write-Log "Log: $script:LogFile" 'INFO'
-    exit 0
+    exit $(if ($preflightScanErrors -gt 0) { 1 } else { 0 })
 }
 
 # ============================================================ RESCUE MODE ====
@@ -1658,14 +1925,8 @@ if ($Mode -eq 'Rescue') {
         exit 1
     }
 
-    # Guard: destination must not be inside the source, or robocopy will
-    # recurse into its own output.
-    $destFull = [System.IO.Path]::GetFullPath($Destination)
-    $srcFull = [System.IO.Path]::GetFullPath($Target)
-    if ($destFull.TrimEnd('\').ToLower().StartsWith($srcFull.TrimEnd('\').ToLower())) {
-        Write-Log "Destination is inside the source. Choose a path on a different drive." 'FAIL'
-        exit 1
-    }
+    # Paths and overlap were checked before creating any run artefacts.
+    $destFull = $Destination
 
     Write-Log "Source      : $Target   (READ ONLY)" 'STEP'
     Write-Log "Destination : $Destination" 'STEP'
@@ -1735,10 +1996,23 @@ if ($Mode -eq 'Rescue') {
     Write-Log "             (robocopy's default is /R:1000000 /W:30 - hours per bad file)" 'INFO'
     if ($script:DryRun) { Write-Log "  /L  LIST ONLY - nothing will actually be copied" 'DRY' }
 
-    if (-not $Force -and -not $script:DryRun) {
-        if ((Read-Host "Type YES to start the copy") -ne 'YES') { Write-Log "Aborted." 'FAIL'; exit 1 }
+    if (-not $script:DryRun) {
+        if (-not $PSCmdlet.ShouldProcess($Destination, "Rescue files from $Target")) {
+            Write-Log "Rescue was not performed." 'INFO'; exit 0
+        }
+        if (-not $Force -and (Read-Host "Type YES to start the copy") -ne 'YES') {
+            Write-Log "Aborted." 'FAIL'; exit 1
+        }
     }
 
+    # Recheck after snapshots and confirmation; a technician may have selected
+    # or populated the destination while the source scan was running.
+    try {
+        Assert-EmptyRescueDestination $Destination
+    } catch {
+        Write-Log "Rescue destination validation failed: $($_.Exception.Message)" 'FAIL'
+        exit 1
+    }
     $swR = [System.Diagnostics.Stopwatch]::StartNew()
     # AlwaysRun: robocopy's own /L flag provides the dry run, so let it execute.
     $rc = Invoke-Native -Exe 'robocopy.exe' -Arguments $roboArgs -AlwaysRun
@@ -1759,20 +2033,23 @@ if ($Mode -eq 'Rescue') {
     }
 
     # Prove the source was untouched.
+    $sourceChanged = $false
     if (-not $script:DryRun) {
         $snapAfter = Join-Path $BackupDir 'source-permissions-AFTER.csv'
-        Write-Log "Re-reading source permissions to prove nothing changed..." 'STEP'
+        Write-Log "Comparing observed source metadata within depth $Depth..." 'STEP'
         Save-PermissionSnapshot -Root $Target -MaxDepth $Depth -OutFile $snapAfter -Stage 'after-rescue' | Out-Null
 
         $diff = Compare-PermissionSnapshots -BeforeCsv $snapBefore -AfterCsv $snapAfter `
             -OutFile (Join-Path $BackupDir 'CHANGE-REPORT.txt')
 
-        if ($diff.Vanished -eq 0 -and $diff.OwnerChanged -eq 0 -and $diff.SddlChanged -eq 0) {
-            Write-Log "VERIFIED: source drive permissions and ownership are byte-identical" 'OK'
-            Write-Log "to before the copy. Nothing on the client's drive was altered." 'OK'
+        if ($diff.Vanished -eq 0 -and $diff.Appeared -eq 0 -and $diff.OwnerChanged -eq 0 -and
+            $diff.SddlChanged -eq 0 -and $diff.AttributesChanged -eq 0) {
+            Write-Log "VERIFIED: observed source permissions, ownership and attributes match" 'OK'
+            Write-Log "the pre-copy snapshot within depth $Depth. File contents were not compared." 'OK'
         } else {
+            $sourceChanged = $true
             Write-Log "Source changed unexpectedly: $($diff.OwnerChanged) owner, " 'FAIL'
-            Write-Log "$($diff.SddlChanged) permission, $($diff.Vanished) vanished. See CHANGE-REPORT.txt" 'FAIL'
+            Write-Log "$($diff.SddlChanged) permission, $($diff.AttributesChanged) attribute, $($diff.Vanished) vanished, $($diff.Appeared) appeared. See CHANGE-REPORT.txt" 'FAIL'
         }
         Write-Log ("Elapsed: {0:hh\:mm\:ss}" -f $swR.Elapsed) 'INFO'
         Write-Log "" 'INFO'
@@ -1783,7 +2060,7 @@ if ($Mode -eq 'Rescue') {
     }
 
     Write-Log "Artefacts: $BackupDir" 'INFO'
-    exit $(if ($rc -ge 8) { 1 } else { 0 })
+    exit $(if ($rc -ge 8 -or $sourceChanged) { 1 } else { 0 })
 }
 
 # ============================================================ REPAIR PHASE ===
@@ -1794,6 +2071,11 @@ Write-Banner $(if ($script:DryRun) { "REPAIR - DRY RUN (nothing will be executed
 Write-Log "You are about to modify the CLIENT'S drive. If the goal is simply to get" 'WARN'
 Write-Log "the data back, -Mode Rescue copies it off without touching the source at" 'WARN'
 Write-Log "all and is the safer choice. Repair is for when the drive itself must work." 'WARN'
+
+if ($preflightScanIssues.Count -gt 0) {
+    Write-Log "Repair refused: the scan encountered errors or reparse points. Recursive native permission changes could reach unassessed locations." 'FAIL'
+    exit 1
+}
 
 if ($denied.Count -eq 0) {
     Write-Log "Nothing is denied. Exiting without any change." 'OK'
@@ -1829,15 +2111,17 @@ Write-Log "" 'INFO'
 Write-Log "No file content is read, written, moved or deleted at any point." 'OK'
 
 if (-not $script:DryRun) {
+    if (-not $PSCmdlet.ShouldProcess($Target, "Repair access (backup first)")) {
+        Write-Log "Repair was not performed." 'INFO'; exit 0
+    }
     if (-not $Force -and (Read-Host "Type YES to proceed") -ne 'YES') {
         Write-Log "Aborted by operator." 'FAIL'; exit 1
-    }
-    if (-not $PSCmdlet.ShouldProcess($Target, "Repair access (backup first)")) {
-        Write-Log "WhatIf - no changes made." 'INFO'; exit 0
     }
 }
 
 $sw = [System.Diagnostics.Stopwatch]::StartNew()
+$repairCommandFailures = 0
+$repairScanIncomplete = $false
 
 # --- inventory + full permission snapshot BEFORE ---
 Write-Log "Inventory before..." 'STEP'
@@ -1853,13 +2137,16 @@ Save-PermissionSnapshot -Root $Target -MaxDepth $Depth -OutFile $snapBefore -Sta
 # --- step 1: back up DACLs ---
 # MS doc example: icacls c:\windows\* /save aclfile /t   ->  icacls c:\windows\ /restore aclfile
 Write-Log "Step 1: Exporting current permissions..." 'STEP'
-Invoke-Native -Exe 'icacls.exe' -Arguments @((Join-Path $Target '*'), '/save', $AclBackupFile, '/T', '/C') | Out-Null
+$backupRc = Invoke-Native -Exe 'icacls.exe' -Arguments @((Join-Path $Target '*'), '/save', $AclBackupFile, '/T', '/C')
 
 if (-not $script:DryRun) {
     if (-not (Test-Path -LiteralPath $AclBackupFile) -or (Get-Item $AclBackupFile).Length -eq 0) {
         Write-Log "Permission backup is missing or empty. Refusing to continue without a" 'FAIL'
         Write-Log "way back. See $script:LogFile for what icacls reported." 'FAIL'
         exit 1
+    }
+    if ($backupRc -ne 0) {
+        Write-Log "The DACL export returned $backupRc. The backup is partial: previously unreadable items may be missing. Review run.log and the owner/SDDL manifest before relying on Restore." 'WARN'
     }
     Write-Log ("Backup: {0} ({1:N0} KB)" -f $AclBackupFile, ((Get-Item $AclBackupFile).Length / 1KB)) 'OK'
 }
@@ -1874,22 +2161,40 @@ try {
 } catch { }
 
 # --- step 2: additive grant ---
+if (-not $script:DryRun -and $ownerRows.Count -gt 0) {
+    $ownerRows | Export-Csv -LiteralPath $OwnerManifest -NoTypeInformation -Encoding UTF8
+}
 Write-Log "Step 2: Adding Full Control (existing entries preserved)..." 'STEP'
 $grantArgs = @($Target)
 foreach ($g in $Grantees) { $grantArgs += @('/grant', "${g}:(OI)(CI)F") }
 $grantArgs += @('/T', '/C', '/Q')
-Invoke-Native -Exe 'icacls.exe' -Arguments $grantArgs | Out-Null
+$grantRc = Invoke-Native -Exe 'icacls.exe' -Arguments $grantArgs
+if ($grantRc -ne 0) {
+    $repairCommandFailures++
+    Write-Log "The recursive permission grant returned $grantRc. Continuing the per-directory recovery; this run will report the command failure for review." 'WARN'
+}
 
 # --- steps 3-4: iterative, per-directory ownership ---
 $pass = 0
 $remaining = if ($script:DryRun) { $denied } else { Get-DeniedPaths -Root $Target -MaxDepth $Depth }
-
-if ($remaining.Count -eq 0) {
-    Write-Log "Access restored by the permission grant alone. No ownership changed." 'OK'
-    Write-Log "This is the cleanest possible outcome." 'OK'
+if (-not $script:DryRun -and $script:ScanIssues.Count -gt 0) {
+    $repairScanIncomplete = $true
+    Write-Log "The post-grant scan is incomplete. Stopping further permission changes; review the scan diagnostics." 'FAIL'
+    foreach ($issue in $script:ScanIssues) {
+        Write-Log "Scan $($issue.Kind): $($issue.Path) - $($issue.Message)" 'WARN'
+    }
 }
 
-while ($remaining.Count -gt 0 -and $pass -lt $MaxPasses) {
+if ($remaining.Count -eq 0 -and -not $repairScanIncomplete) {
+    if ($repairCommandFailures -eq 0) {
+        Write-Log "Access restored by the permission grant alone. No ownership changed." 'OK'
+        Write-Log "This is the cleanest possible outcome." 'OK'
+    } else {
+        Write-Log "Scanned directories are accessible, but the permission grant reported errors. Review run.log." 'WARN'
+    }
+}
+
+while ($remaining.Count -gt 0 -and $pass -lt $MaxPasses -and -not $repairScanIncomplete) {
     $pass++
     Write-Log "Step 3 (pass $pass): $($remaining.Count) folder(s) still denied." 'STEP'
 
@@ -1898,11 +2203,31 @@ while ($remaining.Count -gt 0 -and $pass -lt $MaxPasses) {
         $i++
         Write-Log ("  [{0}/{1}] {2}" -f $i, $remaining.Count, $d) 'INFO'
 
+        $originalOwner = '(unreadable before takeown)'
+        if (-not $script:DryRun) {
+            $originalSddl = ''
+            try {
+                $originalAcl = Get-Acl -LiteralPath $d -ErrorAction Stop
+                $originalOwner = $originalAcl.Owner
+                $originalSddl = $originalAcl.Sddl
+            } catch { }
+            $ownerRows.Add([pscustomobject]@{
+                    Path = $d; Stage = "pass$pass-before-takeown"
+                    OriginalOwner = $originalOwner; Sddl = $originalSddl
+                })
+            # Persist before each change so interruption cannot lose the audit.
+            $ownerRows | Export-Csv -LiteralPath $OwnerManifest -NoTypeInformation -Encoding UTF8
+        }
+
         # NOT /R and NOT /D. Per Microsoft's takeown documentation, /D is only
         # valid with /R, and it is /D Y that replaces the directory ACL with
         # "user full control only". Without them, only the owner changes.
         # /A assigns to the Administrators group, which is portable.
-        Invoke-Native -Exe 'takeown.exe' -Arguments @('/F', $d, '/A') -Quiet | Out-Null
+        $takeownRc = Invoke-Native -Exe 'takeown.exe' -Arguments @('/F', $d, '/A') -Quiet
+        if ($takeownRc -ne 0) {
+            $repairCommandFailures++
+            Write-Log "Ownership command failed for '$d' (exit $takeownRc). Review run.log." 'WARN'
+        }
 
         # Now that we own it we hold implicit READ_CONTROL/WRITE_DAC, so the
         # pre-change ACL can finally be recorded before we modify it.
@@ -1910,24 +2235,47 @@ while ($remaining.Count -gt 0 -and $pass -lt $MaxPasses) {
             try {
                 $a = Get-Acl -LiteralPath $d -ErrorAction Stop
                 $ownerRows.Add([pscustomobject]@{
-                        Path = $d; Stage = "pass$pass-before-grant"; OriginalOwner = $a.Owner; Sddl = $a.Sddl
+                        Path = $d; Stage = "pass$pass-before-grant"; OriginalOwner = $originalOwner; Sddl = $a.Sddl
                     })
             } catch {
                 $ownerRows.Add([pscustomobject]@{
                         Path = $d; Stage = "pass$pass-unreadable"; OriginalOwner = '(unreadable)'; Sddl = '' })
             }
+            $ownerRows | Export-Csv -LiteralPath $OwnerManifest -NoTypeInformation -Encoding UTF8
         }
 
         $ga = @($d)
         foreach ($g in $Grantees) { $ga += @('/grant', "${g}:(OI)(CI)F") }
         $ga += @('/T', '/C', '/Q')
-        Invoke-Native -Exe 'icacls.exe' -Arguments $ga -Quiet | Out-Null
+        $directoryGrantRc = Invoke-Native -Exe 'icacls.exe' -Arguments $ga -Quiet
+        if ($directoryGrantRc -ne 0) {
+            $repairCommandFailures++
+            Write-Log "Permission grant failed for '$d' (exit $directoryGrantRc). Review run.log." 'WARN'
+        }
     }
 
     if ($script:DryRun) { Write-Log "  (dry run - stopping after one illustrative pass)" 'DRY'; break }
 
     $next = Get-DeniedPaths -Root $Target -MaxDepth $Depth
-    if ($next.Count -ge $remaining.Count) {
+    if ($script:ScanIssues.Count -gt 0) {
+        $repairScanIncomplete = $true
+        Write-Log "The access scan is incomplete. Stopping further permission changes; review the scan diagnostics." 'FAIL'
+        foreach ($issue in $script:ScanIssues) {
+            Write-Log "Scan $($issue.Kind): $($issue.Path) - $($issue.Message)" 'WARN'
+        }
+        $remaining = $next
+        break
+    }
+    # Unlocking one parent can reveal several locked children. A larger
+    # count therefore does not mean the pass made no progress. Stop only
+    # when the denied path set is unchanged; MaxPasses bounds other cases.
+    $samePaths = ($next.Count -eq $remaining.Count)
+    if ($samePaths) {
+        foreach ($candidate in $next) {
+            if ($remaining -notcontains $candidate) { $samePaths = $false; break }
+        }
+    }
+    if ($samePaths) {
         Write-Log "No further progress on pass $pass - stopping the loop." 'WARN'
         $remaining = $next
         break
@@ -1952,12 +2300,20 @@ if ($script:DryRun) {
 
 Write-Log "Step 5: Verifying..." 'STEP'
 $final = Get-DeniedPaths -Root $Target -MaxDepth $Depth
+if ($script:ScanIssues.Count -gt 0) {
+    $repairScanIncomplete = $true
+    foreach ($issue in $script:ScanIssues) {
+        Write-Log "Final scan $($issue.Kind): $($issue.Path) - $($issue.Message)" 'WARN'
+    }
+}
 $invAfter = Get-Inventory -Root $Target -MaxDepth $Depth
 
 Write-Log "Recording permissions after the change and diffing..." 'STEP'
 Save-PermissionSnapshot -Root $Target -MaxDepth $Depth -OutFile $snapAfter -Stage 'after-repair' | Out-Null
 $diff = Compare-PermissionSnapshots -BeforeCsv $snapBefore -AfterCsv $snapAfter `
     -OutFile (Join-Path $BackupDir 'CHANGE-REPORT.txt')
+$integrityFailed = ($diff.Vanished -gt 0 -or $invAfter.Files -lt $invBefore.Files -or
+    $invAfter.Bytes -lt $invBefore.Bytes)
 
 Write-Banner "RESULT"
 
@@ -1978,11 +2334,17 @@ if ($invAfter.Files -lt $invBefore.Files -or $invAfter.Bytes -lt $invBefore.Byte
     Write-Log "FILE COUNT OR SIZE DECREASED. This should be impossible - this script never" 'FAIL'
     Write-Log "deletes. Stop, do not write to the drive again, and investigate immediately." 'FAIL'
 } else {
-    Write-Log "No files or bytes lost (counts rose or held steady, as expected)." 'OK'
+    Write-Log "No decrease in observed file counts or byte totals within depth $Depth." 'OK'
 }
 
-if ($final.Count -eq 0) {
-    Write-Log "All scanned locations are accessible. Repair successful." 'OK'
+if ($repairScanIncomplete) {
+    Write-Log "Repair verification is incomplete because locations could not be scanned. This drive has not been cleared." 'FAIL'
+} elseif ($integrityFailed) {
+    Write-Log "Repair verification failed because items disappeared or visible file counts or bytes decreased. Review CHANGE-REPORT.txt." 'FAIL'
+} elseif ($final.Count -eq 0 -and $repairCommandFailures -eq 0) {
+        Write-Log "All scanned directories can be enumerated. Repair verification passed within depth $Depth." 'OK'
+} elseif ($final.Count -eq 0) {
+    Write-Log "Scanned directories are accessible, but $repairCommandFailures native command(s) reported errors. Review run.log; this run returns failure until those errors are assessed." 'FAIL'
 } else {
     Write-Log "$($final.Count) location(s) still inaccessible:" 'FAIL'
     $final | Select-Object -First 15 | ForEach-Object { Write-Log "    $_" 'FAIL' }
@@ -1998,9 +2360,12 @@ if ($final.Count -eq 0) {
 Write-Host ""
 Write-Log ("Elapsed: {0:mm\:ss}" -f $sw.Elapsed) 'INFO'
 Write-Host ""
-Write-Host "  TO UNDO THE PERMISSION CHANGES FROM THIS RUN:" -ForegroundColor Yellow
+Write-Host "  TO RESTORE THE DESCENDANT DACLs SAVED IN THIS RUN (PARTIAL UNDO):" -ForegroundColor Yellow
 Write-Host "    .\Fix-DriveAccess.ps1 -Path '$Target' -Mode Restore -RestoreFrom '$AclBackupFile'" -ForegroundColor Yellow
 Write-Host ""
 Write-Host "  Ownership changes are recorded in owner-changes.csv but are NOT reverted" -ForegroundColor Yellow
 Write-Host "  by Restore. Keep $BackupDir until the client signs off." -ForegroundColor Yellow
 Write-Host ""
+
+exit $(if ($repairCommandFailures -gt 0 -or $repairScanIncomplete -or
+        $final.Count -gt 0 -or $integrityFailed) { 1 } else { 0 })

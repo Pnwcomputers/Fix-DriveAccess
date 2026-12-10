@@ -1,7 +1,76 @@
 # Verification record — Fix-DriveAccess.ps1
 
-Prepared 2026-07-28. Every behavioural claim the script makes is listed below
-with the source it was checked against, or is explicitly marked as unverified.
+Originally prepared 2026-07-28; current-version review added 2026-12-09.
+Historical records below retain their original context and are not a claim
+that version 15 passed the old bench run.
+
+## Version 16 — destination safety (pending Windows validation)
+
+Microsoft's [robocopy reference](https://learn.microsoft.com/en-us/windows-server/administration/windows-commands/robocopy)
+documents the switches required to avoid replacing existing destination files.
+Rather than silently skipping potentially incomplete recovered files, Rescue
+now requires a fresh or empty dedicated destination and rechecks it immediately
+before invoking robocopy. Hidden entries and existing files are rejected; access
+errors fail closed. This is not an atomic reservation: concurrent changes after
+the final check are not excluded. Keep the destination dedicated to this run.
+
+Four additional safe regression cases were added; they have not been run in
+this editing session. The version 15 results below are historical, and the
+elevated bench gate remains outstanding.
+
+## Version 15 — historical verification and limits
+
+The safe automated suite in `tests/Run-SafeTests.ps1` parses the production
+script, extracts its helper functions, and runs the main flow with every ACL,
+hardware, privilege and drive-tool operation replaced by a test double. It
+uses ordinary disposable files, a disposable junction and harmless PowerShell
+child processes. No real takeown, icacls or robocopy operations are executed.
+The workflow runs this gate on Windows PowerShell 5.1 and PowerShell 7.
+
+Regression coverage includes WhatIf with no artefacts/native calls/prompts,
+DryRun, Force, nonzero native statuses, incomplete scan diagnostics, nested
+recovery progression, metadata/inventory failures, path containment and native
+argument round trips. Log-open and missing-executable failures are covered.
+The exact current check count is printed by the runner; run it with:
+
+```powershell
+.\tests\Run-SafeTests.ps1
+```
+
+Local result on 2026-12-09: **48/48 passed on Windows PowerShell
+5.1.26100.5514 and 48/48 on PowerShell 7.6.9**, using the original environment.
+Both runs include short/long alias containment, real disposable-junction
+exclusion, device namespace rejection and visible log-write failure checks.
+
+Behavioral changes were checked against Microsoft's [ShouldProcess guidance](https://learn.microsoft.com/en-us/powershell/scripting/learn/deep-dives/everything-about-shouldprocess),
+[Windows argument parsing rules](https://learn.microsoft.com/en-us/cpp/c-language/parsing-c-command-line-arguments)
+and [robocopy return codes/options](https://learn.microsoft.com/en-us/windows-server/administration/windows-commands/robocopy).
+These sources establish command semantics, not end-to-end recovery success.
+
+**Not run for version 15:** the elevated, ACL-changing `-Mode SelfTest` and
+real-drive Report/Rescue/Repair/Restore. A fresh 12/12 bench result is required
+before client use. The safe suite cannot prove actual NTFS ACL behavior,
+privilege handling, hardware health or recovery of unreadable files.
+
+Corrections to earlier broad claims:
+
+- Report tests directory enumeration within the scan depth, not file content
+  access. Non-access I/O errors now prevent an all-clear. Reparse points are
+  skipped and recorded; Repair refuses discovered scan issues. Deeper links,
+  path aliases and concurrent filesystem changes remain a scope limit.
+- Before/after snapshots cover observed, depth-limited metadata. Rescue now
+  also compares attributes and newly appeared paths. Matching snapshots do
+  not prove unchanged file bytes or completeness of inaccessible subtrees.
+- `permissions.acl` can omit unreadable entries and excludes the root DACL.
+  Restore only replays that file's DACLs; it does not restore owners, the root
+  DACL or every unreadable item. A nonempty backup can still be partial.
+- Original owners are read before takeown when possible, otherwise explicitly
+  marked unknown. After-takeown SDDL is separately staged before granting;
+  records are persisted before changes rather than only at successful exit.
+- DryRun still creates diagnostics and can run temporary ACL probes. Rescue
+  DryRun executes robocopy `/L`. WhatIf is an early action preview, not a scan.
+- Native errors make Repair return failure even when directory access later
+  recovers. A successful exit is bounded to the operation's stated scope.
 
 ---
 

@@ -3,6 +3,50 @@
 All notable changes to this project are documented here.
 Full defect analysis lives in [docs/VERIFICATION.md](docs/VERIFICATION.md).
 
+## [16] - 2026-12-10
+
+### Fixed
+- Rescue refuses populated destinations, existing files and volume/share roots,
+  including during native list-only previews. Hidden entries count as existing
+  data. The destination is checked before run artefacts and again before the
+  native copy. This intentionally prevents in-place resume.
+- Added safe regression cases for destination collisions, hidden files,
+  populated directories and volume roots.
+
+### Verification limit
+- New checks have not yet been executed on Windows. The version 15 results
+  below remain historical. Elevated disposable-fixture testing is required.
+
+## [15] - 2026-12-09
+
+### Fixed
+- `-WhatIf` exits before artefacts, ACL probes, prompts or native commands;
+  Rescue and Restore now honor `ShouldProcess` for real operations too.
+- Restore, Repair and Rescue verification failures return a nonzero status.
+  Native stdout, stderr and exit codes are logged; log-open failures prevent
+  tool startup, and process resources are disposed.
+- Windows argument quoting handles empty arguments, embedded quotes and
+  trailing backslashes, including on PowerShell 5.1.
+- Scans retain I/O errors and excluded reparse points as incomplete diagnostics.
+  Repair refuses incomplete preflight scans; nested recovery compares denied
+  path sets rather than stopping when new child denials increase the count.
+- Source, destination and backup paths are normalized and checked for overlap
+  and existing ancestor links. Previous run artefacts cannot be overwritten.
+- Owner records are persisted before changes and distinguish unreadable
+  original owners from the owner observed after takeown.
+- Snapshot comparisons include attribute changes; Rescue detects additions
+  as well as missing paths and owner/ACL changes in the observed scope.
+
+### Added
+- A safe regression suite and CI on Windows PowerShell 5.1 and PowerShell 7.
+- Explicit documentation of directory scan depth, partial Restore coverage,
+  preview behavior and conservative exit statuses.
+
+### Verification limit
+- Automated tests use mocked drive tools and disposable files. The historical
+  12/12 elevated bench result does not validate this version; rerun SelfTest
+  on disposable bench data before using it on client drives.
+
 ## [14] - 2026-07-28
 
 Development of this tool happened in one session, driven by testing. Versions
