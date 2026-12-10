@@ -174,6 +174,25 @@ restores. Anything less than 12/12 means don't use it. **`SKIP` is not `PASS`.**
 
 ---
 
+## PNWC WinPE recovery integration (experimental)
+
+The [PNWC WinPE Builder](https://github.com/Pnwcomputers/PNWC-WinPE-Builder)
+has a proposed optional Report-mode integration in
+[builder PR #3](https://github.com/Pnwcomputers/PNWC-WinPE-Builder/pull/3).
+Use the exact reviewed script and independently established SHA-256.
+This does not establish WinPE compatibility: the elevated self-test and
+a disposable WinPE boot test are required before field use.
+
+Validate the Report mode on a disposable NTFS VHD attached to a VM:
+confirm correct source selection, separate report storage, inaccessible
+directory handling, incomplete scans and meaningful native/provider failures.
+Check the source metadata against an independently acquired baseline.
+WinPE privilege behavior and unavailable Storage/WMI providers may differ
+from full Windows; unknown health is not a pass. The PE launcher does not
+expose Repair, Restore or Rescue. Those modes require their own validation,
+including copy content verification and interrupted-copy behavior.
+Use a hardware write blocker when forensic preservation is required.
+
 ## Requirements
 
 - Windows PowerShell 5.1 or later
