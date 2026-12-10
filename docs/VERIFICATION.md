@@ -4,7 +4,21 @@ Originally prepared 2026-07-28; current-version review added 2026-12-09.
 Historical records below retain their original context and are not a claim
 that version 15 passed the old bench run.
 
-## Version 15 — current verification and limits
+## Version 16 — destination safety (pending Windows validation)
+
+Microsoft's [robocopy reference](https://learn.microsoft.com/en-us/windows-server/administration/windows-commands/robocopy)
+documents the switches required to avoid replacing existing destination files.
+Rather than silently skipping potentially incomplete recovered files, Rescue
+now requires a fresh or empty dedicated destination and rechecks it immediately
+before invoking robocopy. Hidden entries and existing files are rejected; access
+errors fail closed. This is not an atomic reservation: concurrent changes after
+the final check are not excluded. Keep the destination dedicated to this run.
+
+Four additional safe regression cases were added; they have not been run in
+this editing session. The version 15 results below are historical, and the
+elevated bench gate remains outstanding.
+
+## Version 15 — historical verification and limits
 
 The safe automated suite in `tests/Run-SafeTests.ps1` parses the production
 script, extracts its helper functions, and runs the main flow with every ACL,
