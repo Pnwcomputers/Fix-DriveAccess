@@ -57,7 +57,7 @@ Recovery success is `Succeeded`/0; a recovery exception is `Failed`/20. The CLI
 returns 0 for success, 20 for failure, or 40 when `ShouldProcess` declines the
 operation (including `-WhatIf`). Existing Fix-DriveAccess exit codes are unchanged.
 Render the case with `Export-PnwcCaseReport` from `toolkit/PNWC.Toolkit.psm1`.
-The [central operations manual](https://github.com/Pnwcomputers/PNWC-WinPE-Builder/blob/main/docs/OPERATIONS.md)
+The [central operations manual](https://github.com/Pnwcomputers/PNWC-WinPE-Builder/blob/a410c1f909c858ebe45ba3afafed342d2aaf1aed/docs/OPERATIONS.md)
 describes the broader toolkit handoff.
 
 ## Scope and remaining verification
