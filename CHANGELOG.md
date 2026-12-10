@@ -3,6 +3,20 @@
 All notable changes to this project are documented here.
 Full defect analysis lives in [docs/VERIFICATION.md](docs/VERIFICATION.md).
 
+## Verified recovery 1.1.0 (experimental) - Unreleased
+
+- Add opt-in `-RecordUnsupported`. Links, EFS items, files/subdirectories that
+  fail with an I/O or access error, and unsupported names inside the source
+  are recorded in the pinned manifest instead of stopping the run. They are
+  never followed, decrypted or copied. Remaining files are recovered with the
+  same SHA-256, no-overwrite guarantees. Any exclusion makes the outcome
+  `Partial`, exit 10, in the CLI, receipt and case envelope.
+- Resume refuses a mode different from the first run. Default behavior, manifest
+  shape and exits 0/20/40 are unchanged when the switch is omitted.
+- Add 7 fixture checks: disposable junctions, a file held open without sharing,
+  a mocked access-denied subdirectory, a tilde-digit name, limits and CLI/case
+  exit 10. No ACL changes, real EFS or physical media.
+
 ## Verified recovery 1.0.0 (experimental) - 2026-12-10
 
 - Add a separate readable-file recovery command with an immutable SHA-256 source

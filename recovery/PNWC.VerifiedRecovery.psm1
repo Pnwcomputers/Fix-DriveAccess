@@ -66,37 +66,106 @@ function Get-RecoveryHash {
     } finally { $sha.Dispose(); $stream.Dispose() }
 }
 
+function Get-RecoveryDirectoryEntries {
+    # Materialized per directory so enumeration failures surface in one place.
+    param([string]$Path)
+    return @([IO.Directory]::EnumerateFileSystemEntries($Path))
+}
+
+function Get-RecoveryInnermostException {
+    param($ErrorRecord)
+    $cause = $ErrorRecord.Exception
+    while ($cause.InnerException) { $cause = $cause.InnerException }
+    return $cause
+}
+
+function Test-RecoveryReadFailure {
+    # Only ordinary I/O and access failures may be recorded. Anything else,
+    # including a reparse/EFS refusal raised by a concurrent change, still stops.
+    param($ErrorRecord)
+    $cause = Get-RecoveryInnermostException $ErrorRecord
+    return ($cause -is [IO.IOException] -or $cause -is [UnauthorizedAccessException]) -and
+        $cause -isnot [IO.FileNotFoundException] -and $cause -isnot [IO.DirectoryNotFoundException]
+}
+
 function Get-RecoveryInventory {
-    param([string]$Root, [int]$MaxFiles, [int]$MaxDepth)
+    param([string]$Root, [int]$MaxFiles, [int]$MaxDepth, [switch]$RecordUnsupported)
     $files = New-Object 'System.Collections.Generic.List[object]'
     $directories = New-Object 'System.Collections.Generic.List[string]'
+    $excluded = New-Object 'System.Collections.Generic.List[object]'
     $pending = New-Object 'System.Collections.Generic.Stack[object]'
-    $pending.Push([pscustomobject]@{ Path = $Root; Depth = 0 })
+    $pending.Push([pscustomobject]@{ Path = $Root; Depth = 0; Relative = '' })
     while ($pending.Count -gt 0) {
         $next = $pending.Pop()
         Assert-RecoveryOrdinaryPath $next.Path
-        foreach ($entry in [IO.Directory]::EnumerateFileSystemEntries($next.Path)) {
-            $entry = Resolve-RecoveryPath $entry
-            Assert-RecoveryOrdinaryPath $entry
-            $relative = $entry.Substring($Root.TrimEnd('\').Length + 1)
+        if ($RecordUnsupported -and $next.Depth -gt 0) {
+            try { $entries = Get-RecoveryDirectoryEntries $next.Path }
+            catch {
+                if (-not (Test-RecoveryReadFailure $_)) { throw }
+                # The directory itself is still created; its contents are not claimed.
+                $excluded.Add([pscustomobject][ordered]@{ RelativePath = $next.Relative; Reason = 'UnreadableDirectory' })
+                if (($files.Count + $excluded.Count) -gt $MaxFiles) { throw 'MaxFiles reached; recovery inventory is incomplete.' }
+                continue
+            }
+        } else { $entries = Get-RecoveryDirectoryEntries $next.Path }
+        foreach ($rawEntry in $entries) {
+            $rootLength = $Root.TrimEnd('\').Length + 1
+            if ($RecordUnsupported) {
+                try { $entry = Resolve-RecoveryPath $rawEntry }
+                catch {
+                    $excluded.Add([pscustomobject][ordered]@{ RelativePath = $rawEntry.Substring($rootLength); Reason = 'UnsupportedName' })
+                    if (($files.Count + $excluded.Count) -gt $MaxFiles) { throw 'MaxFiles reached; recovery inventory is incomplete.' }
+                    continue
+                }
+            } else {
+                $entry = Resolve-RecoveryPath $rawEntry
+                Assert-RecoveryOrdinaryPath $entry
+            }
+            $relative = $entry.Substring($rootLength)
             if ($relative.Split('\')[0] -ieq '.pnwc-recovery') { throw 'The source uses the reserved .pnwc-recovery name.' }
-            $attributes = [IO.File]::GetAttributes($entry)
+            if ($RecordUnsupported) {
+                # Excluded entries are recorded, never followed, decrypted or copied.
+                $attributes = [IO.File]::GetAttributes($entry)
+                $reason = $null
+                if ($attributes -band [IO.FileAttributes]::ReparsePoint) { $reason = 'ReparsePoint' }
+                elseif ($attributes -band [IO.FileAttributes]::Encrypted) { $reason = 'Encrypted' }
+                if ($reason) {
+                    $excluded.Add([pscustomobject][ordered]@{ RelativePath = $relative; Reason = $reason })
+                    if (($files.Count + $excluded.Count) -gt $MaxFiles) { throw 'MaxFiles reached; recovery inventory is incomplete.' }
+                    continue
+                }
+            } else {
+                $attributes = [IO.File]::GetAttributes($entry)
+            }
             if ($attributes -band [IO.FileAttributes]::Directory) {
                 if ($next.Depth -ge $MaxDepth) { throw "MaxDepth reached; recovery inventory is incomplete: $entry" }
                 $directories.Add($relative)
                 if ($directories.Count -gt $MaxFiles) { throw 'Directory inventory limit reached; recovery is incomplete.' }
-                $pending.Push([pscustomobject]@{ Path = $entry; Depth = ($next.Depth + 1) })
+                $pending.Push([pscustomobject]@{ Path = $entry; Depth = ($next.Depth + 1); Relative = $relative })
             } else {
-                if ($files.Count -ge $MaxFiles) { throw 'MaxFiles reached; recovery inventory is incomplete.' }
-                $hash = Get-RecoveryHash $entry
+                if (($files.Count + $excluded.Count) -ge $MaxFiles) { throw 'MaxFiles reached; recovery inventory is incomplete.' }
+                if ($RecordUnsupported) {
+                    try { $hash = Get-RecoveryHash $entry }
+                    catch {
+                        if (-not (Test-RecoveryReadFailure $_)) { throw }
+                        $excluded.Add([pscustomobject][ordered]@{ RelativePath = $relative; Reason = 'Unreadable' })
+                        continue
+                    }
+                } else { $hash = Get-RecoveryHash $entry }
                 $files.Add([pscustomobject]@{ RelativePath = $relative; Length = $hash.Length; Sha256 = $hash.Sha256 })
             }
         }
     }
-    return [pscustomobject]@{
+    $inventory = [pscustomobject]@{
         Files = @($files.ToArray() | Sort-Object RelativePath)
         Directories = @($directories.ToArray() | Sort-Object)
     }
+    # Default-mode inventories keep their original shape so earlier manifests
+    # still compare byte-for-byte on resume.
+    if ($RecordUnsupported) {
+        $inventory | Add-Member -NotePropertyName Excluded -NotePropertyValue @($excluded.ToArray() | Sort-Object RelativePath, Reason)
+    }
+    return $inventory
 }
 
 function Write-RecoveryNewJson {
@@ -141,6 +210,10 @@ function Invoke-PnwcVerifiedRecovery {
         a no-overwrite File.Move; partial stages remain as evidence, never reused.
         File-level resume retries incomplete files from byte zero. No ACL bypass,
         EFS decryption, ADS, hard-link identity, security or timestamp preservation.
+        -RecordUnsupported records (never follows, decrypts or copies) links,
+        EFS items, unreadable files/directories and unsupported names inside the
+        source, recovers the rest and reports Partial (exit 10). Without it,
+        any such item still fails the whole run.
     #>
     [CmdletBinding(SupportsShouldProcess = $true, ConfirmImpact = 'Medium')]
     param(
@@ -150,7 +223,8 @@ function Invoke-PnwcVerifiedRecovery {
         [ValidateRange(1, 1000000)][int]$MaxFiles = 100000,
         [ValidateRange(0, 256)][int]$MaxDepth = 64,
         [string]$CaseRoot,
-        [string]$CaseId
+        [string]$CaseId,
+        [switch]$RecordUnsupported
     )
     # WhatIf deliberately exits before validation, enumeration or artefacts.
     if (-not $PSCmdlet.ShouldProcess($Destination, 'Recover readable files with content verification; never overwrite')) { return }
@@ -185,7 +259,7 @@ function Invoke-PnwcVerifiedRecovery {
     try {
         # Hash everything before creating a destination. Failure is never a
         # partial-success scan, including unreadable, linked or EFS source data.
-        $inventory = Get-RecoveryInventory $sourcePath $MaxFiles $MaxDepth
+        $inventory = Get-RecoveryInventory $sourcePath $MaxFiles $MaxDepth -RecordUnsupported:$RecordUnsupported
         $stateDirectory = Join-Path $destinationPath '.pnwc-recovery'
         $manifestPath = Join-Path $stateDirectory 'manifest.json'
         if ($Resume) {
@@ -210,6 +284,10 @@ function Invoke-PnwcVerifiedRecovery {
             $manifest = [IO.File]::ReadAllText($manifestPath) | ConvertFrom-Json -ErrorAction Stop
             if ($manifest.SchemaVersion -ne 'pnwc-recovery/1' -or $manifest.Source -ine $sourcePath -or
                 $manifest.Destination -ine $destinationPath) { throw 'Recovery manifest identity does not match this invocation.' }
+            $manifestMode = if ($manifest.PSObject.Properties['UnsupportedItems']) { [string]$manifest.UnsupportedItems } else { 'Fail' }
+            if ($manifestMode -cne $(if ($RecordUnsupported) { 'Record' } else { 'Fail' })) {
+                throw 'Recovery manifest mode does not match; resume with the same -RecordUnsupported setting as the first run.'
+            }
             # Do not use manifest paths for writes. Compare the complete current
             # inventory first, then use only paths produced by our own scanner.
             $pinned = $manifest.Inventory | ConvertTo-Json -Depth 10 -Compress
@@ -217,10 +295,11 @@ function Invoke-PnwcVerifiedRecovery {
             if ($pinned -cne $current) { throw 'Source inventory/content changed since the first run; keep this destination and start a new recovery.' }
         } else {
             $manifest = [ordered]@{
-                SchemaVersion = 'pnwc-recovery/1'; ToolVersion = '1.0.0'
+                SchemaVersion = 'pnwc-recovery/1'; ToolVersion = '1.1.0'
                 CreatedUtc = [DateTime]::UtcNow.ToString('o'); Source = $sourcePath; Destination = $destinationPath
                 Inventory = $inventory
             }
+            if ($RecordUnsupported) { $manifest.UnsupportedItems = 'Record' }
             Write-RecoveryNewJson $manifestPath $manifest
         }
         Assert-RecoveryDestinationInventory $destinationPath $inventory
@@ -275,25 +354,35 @@ function Invoke-PnwcVerifiedRecovery {
         }
         # A source mutation during copying is a failure even if copies match
         # the initial inventory. This is a snapshot check, not a live backup.
-        $finalInventory = Get-RecoveryInventory $sourcePath $MaxFiles $MaxDepth
+        $finalInventory = Get-RecoveryInventory $sourcePath $MaxFiles $MaxDepth -RecordUnsupported:$RecordUnsupported
         if (($inventory | ConvertTo-Json -Depth 10 -Compress) -cne ($finalInventory | ConvertTo-Json -Depth 10 -Compress)) {
             throw 'Source changed during recovery; retained copies are not a complete current snapshot.'
         }
+        $excludedItems = @(if ($RecordUnsupported) { $inventory.Excluded })
+        $byReason = [ordered]@{}
+        foreach ($item in $excludedItems) { $byReason[[string]$item.Reason] = 1 + $(if ($byReason.Contains([string]$item.Reason)) { $byReason[[string]$item.Reason] } else { 0 }) }
+        $partial = $excludedItems.Count -gt 0
         $result = [pscustomobject]@{
-            SchemaVersion = 'pnwc-recovery/1'; ToolVersion = '1.0.0'; Status = 'Succeeded'; ExitCode = 0
+            SchemaVersion = 'pnwc-recovery/1'; ToolVersion = '1.1.0'
+            Status = $(if ($partial) { 'Partial' } else { 'Succeeded' }); ExitCode = $(if ($partial) { 10 } else { 0 })
             Source = $sourcePath; Destination = $destinationPath; ManifestPath = $manifestPath
             Files = $inventory.Files.Count; Copied = $copied; VerifiedExisting = $verified.Count
             Verification = 'SHA256'; Scope = 'Ordinary readable file unnamed data streams only'
+            UnsupportedItems = $(if ($RecordUnsupported) { 'Record' } else { 'Fail' })
+            Excluded = $excludedItems.Count; ExcludedByReason = [pscustomobject]$byReason
+            # The complete list is in the manifest; keep case envelopes bounded.
+            ExcludedSample = @($excludedItems | Select-Object -First 200)
         }
         $receipt = Join-Path $stateDirectory ('result-' + [guid]::NewGuid().ToString('N') + '.json')
         Write-RecoveryNewJson $receipt $result
         if ($case) {
-            Write-PnwcStageResult -CaseDirectory $case.CaseDirectory -Tool 'Fix-DriveAccess.VerifiedRecovery' -ToolVersion '1.0.0' -Status Succeeded -Summary "SHA-256 verified $($result.Files) readable files." -Details $result -NativeExitCode 0 | Out-Null
+            $summary = if ($partial) { "SHA-256 verified $($result.Files) readable files; $($result.Excluded) unsupported or unreadable items recorded and NOT recovered (see manifest)." } else { "SHA-256 verified $($result.Files) readable files." }
+            Write-PnwcStageResult -CaseDirectory $case.CaseDirectory -Tool 'Fix-DriveAccess.VerifiedRecovery' -ToolVersion '1.1.0' -Status $result.Status -Summary $summary -Details $result -NativeExitCode $result.ExitCode | Out-Null
         }
         return $result
     } catch {
         if ($case) {
-            Write-PnwcStageResult -CaseDirectory $case.CaseDirectory -Tool 'Fix-DriveAccess.VerifiedRecovery' -ToolVersion '1.0.0' -Status Failed -Summary $_.Exception.Message -NativeExitCode 20 | Out-Null
+            Write-PnwcStageResult -CaseDirectory $case.CaseDirectory -Tool 'Fix-DriveAccess.VerifiedRecovery' -ToolVersion '1.1.0' -Status Failed -Summary $_.Exception.Message -NativeExitCode 20 | Out-Null
         }
         throw
     } finally { if ($lock) { $lock.Dispose() } }
