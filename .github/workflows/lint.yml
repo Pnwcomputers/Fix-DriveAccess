@@ -7,6 +7,19 @@ on:
   workflow_dispatch:
 
 jobs:
+  safe-regression-tests:
+    name: Safe regression tests (${{ matrix.shell }})
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shell: [powershell, pwsh]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test without elevation or disk permission changes
+        shell: ${{ matrix.shell }}
+        run: .\tests\Run-SafeTests.ps1
+
   psscriptanalyzer:
     name: PSScriptAnalyzer
     # Windows runner: this is a Windows-only tool and several of its calls
