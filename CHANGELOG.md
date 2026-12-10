@@ -3,6 +3,20 @@
 All notable changes to this project are documented here.
 Full defect analysis lives in [docs/VERIFICATION.md](docs/VERIFICATION.md).
 
+## [16] - 2026-12-10
+
+### Fixed
+- Rescue refuses populated destinations, existing files and volume/share roots,
+  including during native list-only previews. Hidden entries count as existing
+  data. The destination is checked before run artefacts and again before the
+  native copy. This intentionally prevents in-place resume.
+- Added safe regression cases for destination collisions, hidden files,
+  populated directories and volume roots.
+
+### Verification limit
+- New checks have not yet been executed on Windows. The version 15 results
+  below remain historical. Elevated disposable-fixture testing is required.
+
 ## [15] - 2026-12-09
 
 ### Fixed
