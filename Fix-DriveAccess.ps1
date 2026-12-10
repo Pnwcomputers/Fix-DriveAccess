@@ -171,6 +171,7 @@ param(
     [ValidateSet('Report', 'Rescue', 'Repair', 'Restore', 'SelfTest')]
     [string]$Mode = 'Report',
 
+    # Rescue accepts only a new or empty dedicated destination folder.
     [string]$Destination,
 
     [switch]$CopySecurity,
@@ -220,7 +221,7 @@ if ($Force -and -not $PSBoundParameters.ContainsKey('Confirm')) {
 # Bumped on every functional change. Printed at the start of every run so you
 # can always tell which build actually executed. If the banner does not match
 # the version you think you are running, you are running a stale copy.
-$script:ScriptVersion = '15 (2026-12-09) - guarded previews and reliable failure reporting'
+$script:ScriptVersion = '16 (2026-12-10) - protected recovery destinations'
 
 # ============================================================ output helpers =
 
@@ -336,6 +337,36 @@ function Assert-NoReparsePoint {
         }
         if ($current.TrimEnd('\').Equals($filesystemRoot, [StringComparison]::OrdinalIgnoreCase)) { break }
         $current = [System.IO.Path]::GetDirectoryName($current)
+    }
+}
+
+function Assert-EmptyRescueDestination {
+    # Fail closed on unreadable destinations; never mistake denied enumeration
+    # for an empty folder. A missing folder is valid.
+    param([Parameter(Mandatory)][string]$LiteralPath)
+    Assert-NoReparsePoint $LiteralPath
+    $root = [System.IO.Path]::GetPathRoot($LiteralPath)
+    if ($LiteralPath.TrimEnd('\').Equals($root.TrimEnd('\'), [StringComparison]::OrdinalIgnoreCase)) {
+        throw 'Rescue requires a dedicated recovery folder, not a volume or share root.'
+    }
+    try {
+        $attributes = [System.IO.File]::GetAttributes($LiteralPath)
+    } catch {
+        $cause = $_.Exception.GetBaseException()
+        if ($cause -is [System.IO.FileNotFoundException] -or
+            $cause -is [System.IO.DirectoryNotFoundException]) { return }
+        throw
+    }
+    if (($attributes -band [System.IO.FileAttributes]::Directory) -eq 0) {
+        throw "Rescue destination is not a directory: $LiteralPath"
+    }
+    $entries = [System.IO.Directory]::EnumerateFileSystemEntries($LiteralPath).GetEnumerator()
+    try {
+        if ($entries.MoveNext()) {
+            throw "Rescue destination is not empty: $LiteralPath. Select a new recovery folder to preserve existing data."
+        }
+    } finally {
+        $entries.Dispose()
     }
 }
 
@@ -1702,6 +1733,7 @@ try {
             (Test-PathWithin -Candidate $Destination -Parent $BackupDir)) {
             throw 'BackupDir and Destination must not overlap. Keep logs separate from recovered files.'
         }
+        Assert-EmptyRescueDestination $Destination
     }
     if ($Mode -eq 'Restore') {
         if (-not $RestoreFrom) { throw '-RestoreFrom is required for Restore mode.' }
@@ -1973,6 +2005,14 @@ if ($Mode -eq 'Rescue') {
         }
     }
 
+    # Recheck after snapshots and confirmation; a technician may have selected
+    # or populated the destination while the source scan was running.
+    try {
+        Assert-EmptyRescueDestination $Destination
+    } catch {
+        Write-Log "Rescue destination validation failed: $($_.Exception.Message)" 'FAIL'
+        exit 1
+    }
     $swR = [System.Diagnostics.Stopwatch]::StartNew()
     # AlwaysRun: robocopy's own /L flag provides the dry run, so let it execute.
     $rc = Invoke-Native -Exe 'robocopy.exe' -Arguments $roboArgs -AlwaysRun
