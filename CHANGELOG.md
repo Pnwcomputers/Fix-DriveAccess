@@ -3,6 +3,21 @@
 All notable changes to this project are documented here.
 Full defect analysis lives in [docs/VERIFICATION.md](docs/VERIFICATION.md).
 
+## Verified recovery 1.0.0 (experimental) - 2026-12-10
+
+- Add a separate readable-file recovery command with an immutable SHA-256 source
+  inventory, explicit file-level resume, new-file staging and no-overwrite
+  commit. Verify existing and committed copies by content; preserve conflicts
+  and interrupted stages. Refuse source mutations, incomplete scans, reparse
+  points, EFS, overlap, unsupported namespaces and short aliases.
+- Add optional shared case ID/folder integration, structured outcomes, immutable
+  logs and a vendored common report contract; preserve legacy Rescue semantics.
+- Make legacy path normalization fail closed if an existing short alias remains
+  ambiguous after attempted expansion.
+- Add 21 safe fixture checks on Windows PowerShell 5.1 and PowerShell 7, including
+  interrupted stages, late destination collisions and same-size/time corruption.
+  Physical recovery, elevated SelfTest and WinPE build/boot remain unverified.
+
 ## [16] - 2026-12-10
 
 ### Fixed

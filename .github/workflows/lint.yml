@@ -8,17 +8,29 @@ on:
 
 jobs:
   safe-regression-tests:
-    name: Safe regression tests (${{ matrix.shell }})
+    name: Safe regression tests (Windows PowerShell and PowerShell 7)
     runs-on: windows-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        shell: [powershell, pwsh]
     steps:
       - uses: actions/checkout@v4
       - name: Test without elevation or disk permission changes
-        shell: ${{ matrix.shell }}
-        run: .\tests\Run-SafeTests.ps1
+        shell: powershell
+        run: |
+          & .\tests\Run-SafeTests.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & .\tests\Run-VerifiedRecoveryTests.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & .\toolkit\Test-PnwcToolkit.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Test PowerShell 7 without disk permission changes
+        shell: pwsh
+        run: |
+          & .\tests\Run-SafeTests.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & .\tests\Run-VerifiedRecoveryTests.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & .\toolkit\Test-PnwcToolkit.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
   psscriptanalyzer:
     name: PSScriptAnalyzer

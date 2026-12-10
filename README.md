@@ -77,6 +77,17 @@ processes write into the recovery destination while the copy runs.
 Rescue compares the observed source metadata before and after copying, within
 the configured scan depth. This does not verify file contents or unreadable items.
 
+### Experimental SHA-256 verified resume
+
+For **ordinary readable files**, the separate opt-in
+[`Invoke-VerifiedRecovery.ps1`](Invoke-VerifiedRecovery.ps1) adds file-level
+resume, a pinned SHA-256 inventory, no-overwrite staging/commit, and optional
+shared case outcomes. It does not bypass ACLs or decrypt EFS. It requires its
+own new/empty destination and cannot resume the existing robocopy Rescue mode.
+See [verified recovery scope, examples and limits](docs/VERIFIED-RECOVERY.md).
+Each utility remains usable independently. The shared case/report contract is
+vendored in `toolkit/`; bulk recovery data can stay on its dedicated volume.
+
 ---
 
 ## Safety properties
