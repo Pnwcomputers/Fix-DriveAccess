@@ -45,7 +45,7 @@ Please never send files from a real customer's drive.
 - The documented limits: unreadable ACLs that cannot be backed up, EFS-encrypted files, and metadata-only comparison in `Rescue`
 - Running against the system drive or with arguments the script already refuses
 - Bugs in Windows tools (`takeown`, `icacls`, `robocopy`). Please report those to Microsoft.
-- Ordinary bugs and feature ideas. Please use [Issues](../../issues) for those.
+- Ordinary bugs and feature ideas. Please use [Issues](https://github.com/Pnwcomputers/Fix-DriveAccess/issues) for those.
 
 ## Disclosure
 
