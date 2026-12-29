@@ -7,6 +7,17 @@ on:
   workflow_dispatch:
 
 jobs:
+  roadmap:
+    name: Roadmap and to-do layout
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+      - name: Check ROADMAP.md and TODO.md
+        run: python3 .github/scripts/check_roadmap.py
+
   safe-regression-tests:
     name: Safe regression tests (Windows PowerShell and PowerShell 7)
     runs-on: windows-latest

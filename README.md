@@ -5,6 +5,8 @@ that no longer exists — the "Access Denied on every folder" job that lands on 
 repair bench when a customer's PC dies and their drive gets plugged into
 another one.
 
+What's proven and what's next: [ROADMAP.md](ROADMAP.md) and [TODO.md](TODO.md).
+
 Built to be **non-destructive by default, and verifiable before you point it at
 a client's drive.**
 
