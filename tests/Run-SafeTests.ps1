@@ -567,6 +567,33 @@ try {
             Assert-NoReparsePoint -LiteralPath (Join-Path $script:Destination 'not-created\output')
         } finally { Remove-Item -LiteralPath $junction -Force }
     }
+    Test-Case 'Destructive-switch guard passes the shipped scripts' {
+        & (Join-Path $PSScriptRoot 'Test-DestructiveSwitches.ps1') *> $null
+        Assert-Equal 0 $LASTEXITCODE 'Guard exit'
+    }
+    $guardCases = @(
+        @{ Name = '/PURGE on the continuation line of the robocopy exclusions'
+            Find = "(Join-Path `$Target '`$RECYCLE.BIN'))"; Replace = "(Join-Path `$Target '`$RECYCLE.BIN'), '/PURGE')" }
+        @{ Name = '/reset in the grant arguments'
+            Find = "`$grantArgs = @()"; Replace = "`$grantArgs = @('/reset')" }
+        @{ Name = '/grant:r in the grant arguments'
+            Find = "`$grantArgs += @('/grant',"; Replace = "`$grantArgs += @('/grant:r'," }
+        @{ Name = 'takeown /R /D on a real folder with -AlwaysRun on the line'
+            Find = "@('/F', `$d, '/A') -Quiet"; Replace = "@('/F', `$d, '/R', '/D', 'Y', '/A') -Quiet -AlwaysRun" }
+        @{ Name = '/MIR in the first robocopy arguments'
+            Find = "'/E', '/B', '/R:1'"; Replace = "'/MIR', '/B', '/R:1'" }
+        @{ Name = 'a self-test folder that is no longer below TEMP'
+            Find = "`$root   = Join-Path `$env:TEMP"; Replace = "`$root   = Join-Path `$Path" }
+    )
+    foreach ($guardCase in $guardCases) {
+        Test-Case "Destructive-switch guard catches $($guardCase.Name)" {
+            $edited = Join-Path $script:Fixture 'guard-case.ps1'
+            Assert-True ($script:Source.Contains($guardCase.Find)) 'The text to edit is no longer in the script'
+            [System.IO.File]::WriteAllText($edited, $script:Source.Replace($guardCase.Find, $guardCase.Replace))
+            & (Join-Path $PSScriptRoot 'Test-DestructiveSwitches.ps1') -Path $edited *> $null
+            Assert-Equal 1 $LASTEXITCODE 'Guard exit'
+        }
+    }
     Test-Case 'Native arguments preserve empty values, embedded quotes and trailing backslashes' {
         . (Import-TestFunction 'ConvertTo-NativeArgument')
         . (Import-TestFunction 'Invoke-Native')

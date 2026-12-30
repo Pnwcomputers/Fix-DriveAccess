@@ -37,16 +37,6 @@ In this repository, "needs nothing" means the GitHub Windows runner can prove it
 - **Done when:** a safe test makes the probe throw, and the report warns that the result is unknown and doesn't print the "enforced" line.
 - **Issue:** none yet
 
-### DRIVE-03: The destructive-switch guard catches every way to add one
-
-- **Milestone:** M1
-- **Needs:** nothing
-- **From:** review of Dec 29
-- **Why:** The guard step in the Lint workflow matches single lines. Trying its patterns on edited copies of the script, it caught `/MIR` on the first `$roboArgs` line, but missed `/PURGE` on that array's continuation line, `/reset` and `/grant:r` in `$grantArgs`, and `takeown /R /D` on a real folder when `-AlwaysRun` is on the same line.
-- **Where:** `.github/workflows/lint.yml` ("Guard against destructive switches"), a small script under `tests/` so it can be run locally
-- **Done when:** the guard reads the parsed script instead of single lines, checks `Invoke-VerifiedRecovery.ps1` and `recovery/` too, passes on the current code, and a test shows it fails on each of the four missed cases.
-- **Issue:** none yet
-
 ### DRIVE-04: The analyzer checks every script that ships
 
 - **Milestone:** M1
@@ -120,3 +110,4 @@ In this repository, "needs nothing" means the GitHub Windows runner can prove it
 ## Done
 
 - DRIVE-00: Roadmap, to-do list and an automatic check of their layout (Dec 29, 2026)
+- DRIVE-03: The destructive-switch guard reads the parsed scripts, covers `Invoke-VerifiedRecovery.ps1` and `recovery/` too, and has a test for each missed case (Dec 29, 2026)

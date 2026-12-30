@@ -110,22 +110,6 @@ jobs:
       - name: Guard against destructive switches
         shell: powershell
         run: |
-          # These are the switches that delete or replace ACLs wholesale. They
-          # must never appear in an executed argument list. Documentation
-          # strings mentioning them are fine, so only real code is checked.
-          $lines = Get-Content .\Fix-DriveAccess.ps1
-          $bad = @()
-
-          # robocopy deleting switches, in an argument array assignment
-          $bad += $lines | Select-String -Pattern 'roboArgs\s*\+?=.*(/MIR|/PURGE|/MOV\b|/MOVE)'
-          # icacls ACL-destroying operations, in an argument array
-          $bad += $lines | Select-String -Pattern "Arguments.*'/reset'"
-          # the destructive takeown form, outside the %TEMP%-fenced self test
-          $bad += $lines | Select-String -Pattern "takeown.*'/R'.*'/D'" |
-                  Where-Object { $_.Line -notmatch 'AlwaysRun' }
-
-          if ($bad) {
-            foreach ($b in $bad) { Write-Host "::error::Destructive switch in executable code: $($b.Line.Trim())" }
-            exit 1
-          }
-          Write-Host "No destructive switches in executable code paths."
+          # Reads the parsed scripts. Runs locally too, on any PowerShell.
+          & .\tests\Test-DestructiveSwitches.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

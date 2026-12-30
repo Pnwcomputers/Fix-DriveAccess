@@ -44,6 +44,10 @@ Full defect analysis lives in [docs/VERIFICATION.md](docs/VERIFICATION.md).
 - `icacls` calls in Repair and Restore pass `/L`, so a symbolic link is handled
   as the link itself.
 
+- The destructive-switch guard reads the parsed scripts instead of single
+  lines, and also covers `Invoke-VerifiedRecovery.ps1` and `recovery/`. Run it
+  with `tests/Test-DestructiveSwitches.ps1`.
+
 ### Verification limit
 - The safe tests use stand-ins for `icacls` and `takeown`. The elevated
   self-test has not been run on this version.
