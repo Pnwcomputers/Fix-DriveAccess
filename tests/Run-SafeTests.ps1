@@ -551,7 +551,7 @@ try {
             Assert-True (Test-OrdinaryFolder -LiteralPath $deep) 'An ordinary folder'
             Assert-True (-not (Test-OrdinaryFolder -LiteralPath (Join-Path $tree 'missing'))) 'An unreadable item is not assumed ordinary'
             Assert-Equal 1 (Get-TreeLinkCheck -Root (Join-Path $tree 'missing')).Unchecked.Count 'A folder that cannot be read is reported'
-        } finally { Remove-Item -LiteralPath $junction -Force }
+        } finally { [System.IO.Directory]::Delete($junction) } # Remove-Item can fail on a junction in PowerShell 5.1
     }
     Test-Case 'Output path validation rejects a junction ancestor before the leaf exists' {
         . (Import-TestFunction 'Get-NormalizedFileSystemPath')
