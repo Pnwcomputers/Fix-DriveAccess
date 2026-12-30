@@ -221,7 +221,7 @@ if ($Force -and -not $PSBoundParameters.ContainsKey('Confirm')) {
 # Bumped on every functional change. Printed at the start of every run so you
 # can always tell which build actually executed. If the banner does not match
 # the version you think you are running, you are running a stale copy.
-$script:ScriptVersion = '16 (2026-12-10) - protected recovery destinations'
+$script:ScriptVersion = '17 (2026-12-29) - repair works folder by folder'
 
 # ============================================================ output helpers =
 
@@ -586,6 +586,43 @@ function Get-DeniedPaths {
 
     # Comma stops PowerShell unrolling the list, so .Count is meaningful at 0 and 1.
     return , $denied
+}
+
+function Test-OrdinaryFolder {
+    # True only when the attributes can be read and the item is not a reparse
+    # point. An unreadable item is not assumed to be ordinary.
+    param([string]$LiteralPath)
+    try {
+        $attrs = [System.IO.File]::GetAttributes($LiteralPath)
+        return (($attrs -band [System.IO.FileAttributes]::ReparsePoint) -eq 0)
+    } catch { return $false }
+}
+
+function Get-TreeLinkCheck {
+    <#
+        Lists every folder below Root at any depth, without following links.
+        Links holds the folder reparse points that were found. Unchecked holds
+        folders that could not be listed, so their contents are not known.
+        The recursive grant runs only when both are empty.
+    #>
+    param([string]$Root)
+
+    $links = New-Object System.Collections.Generic.List[string]
+    $unchecked = New-Object System.Collections.Generic.List[string]
+    $queue = New-Object System.Collections.Generic.Queue[string]
+    $queue.Enqueue($Root)
+    while ($queue.Count -gt 0) {
+        $p = $queue.Dequeue()
+        try {
+            $attrs = [System.IO.File]::GetAttributes($p)
+            if (($attrs -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+                $links.Add($p)
+                continue
+            }
+            foreach ($child in [System.IO.Directory]::GetDirectories($p)) { $queue.Enqueue($child) }
+        } catch { $unchecked.Add($p) }
+    }
+    return [pscustomobject]@{ Links = $links; Unchecked = $unchecked }
 }
 
 function Set-TokenPrivilege {
@@ -1784,7 +1821,7 @@ if ($Mode -eq 'Restore') {
 
     # Verified against MS docs: /save is taken on "<dir>\*" and /restore is
     # applied to "<dir>" - the parent of the relative entries in the file.
-    $rc = Invoke-Native -Exe 'icacls.exe' -Arguments @($Target, '/restore', $RestoreFrom, '/C')
+    $rc = Invoke-Native -Exe 'icacls.exe' -Arguments @($Target, '/restore', $RestoreFrom, '/C', '/L')
     if ($rc -eq 0) { Write-Log "DACLs restored." 'OK' } else { Write-Log "icacls returned $rc - see log." 'WARN' }
     exit $(if ($rc -eq 0) { 0 } else { 1 })
 }
@@ -2093,6 +2130,16 @@ if ($health -and -not $health.Safe -and -not $script:DryRun) {
     exit 1
 }
 
+# The scan above stops at -Depth. Look for links at every depth that can be
+# read now; folders that are still locked are checked again after unlocking.
+Write-Log "Checking the whole folder tree for links (read-only)..." 'STEP'
+$treeCheck = Get-TreeLinkCheck -Root $Target
+if ($treeCheck.Links.Count -gt 0) {
+    Write-Log "Repair refused: $($treeCheck.Links.Count) reparse point(s) found below the scan depth. Nothing was changed." 'FAIL'
+    $treeCheck.Links | Select-Object -First 25 | ForEach-Object { Write-Log "    $_" 'FAIL' }
+    exit 1
+}
+
 # Warn where taking ownership will not help.
 $ownerRightsHits = @($denied | Where-Object { Test-OwnerRightsAce $_ })
 if ($ownerRightsHits.Count -gt 0) {
@@ -2102,13 +2149,15 @@ if ($ownerRightsHits.Count -gt 0) {
 
 Write-Log "" 'INFO'
 Write-Log "Plan:" 'STEP'
-Write-Log "  1. Export current DACLs   : icacls `"$Target*`" /save ... /T /C" 'INFO'
-Write-Log "  2. ADD full control       : icacls `"$Target`" /grant <acct>:(OI)(CI)F /T /C" 'INFO'
+Write-Log "  1. Export current DACLs   : icacls `"$Target*`" /save ... /T /C /L" 'INFO'
+Write-Log "  2. ADD full control       : icacls <one denied folder> /grant <acct>:(OI)(CI)F /C /L" 'INFO'
 Write-Log "                              (no :r, so existing entries are kept)" 'INFO'
 Write-Log "  3. Only where still denied: takeown /F <one folder> /A" 'INFO'
 Write-Log "                              (no /R and no /D - owner changes, ACL is not replaced)" 'INFO'
 Write-Log "                              then record its SDDL, then grant on it" 'INFO'
-Write-Log "  4. Repeat 3 until no progress (max $MaxPasses passes)" 'INFO'
+Write-Log "                              repeat until no progress (max $MaxPasses passes)" 'INFO'
+Write-Log "  4. Only if every folder can be listed and none is a link:" 'INFO'
+Write-Log "                              icacls `"$Target`" /grant <acct>:(OI)(CI)F /T /C /L" 'INFO'
 Write-Log "  5. Compare file counts and report" 'INFO'
 Write-Log "" 'INFO'
 Write-Log "No file content is read, written, moved or deleted at any point." 'OK'
@@ -2140,7 +2189,7 @@ Save-PermissionSnapshot -Root $Target -MaxDepth $Depth -OutFile $snapBefore -Sta
 # --- step 1: back up DACLs ---
 # MS doc example: icacls c:\windows\* /save aclfile /t   ->  icacls c:\windows\ /restore aclfile
 Write-Log "Step 1: Exporting current permissions..." 'STEP'
-$backupRc = Invoke-Native -Exe 'icacls.exe' -Arguments @((Join-Path $Target '*'), '/save', $AclBackupFile, '/T', '/C')
+$backupRc = Invoke-Native -Exe 'icacls.exe' -Arguments @((Join-Path $Target '*'), '/save', $AclBackupFile, '/T', '/C', '/L')
 
 if (-not $script:DryRun) {
     if (-not (Test-Path -LiteralPath $AclBackupFile) -or (Get-Item $AclBackupFile).Length -eq 0) {
@@ -2167,17 +2216,28 @@ try {
 if (-not $script:DryRun -and $ownerRows.Count -gt 0) {
     $ownerRows | Export-Csv -LiteralPath $OwnerManifest -NoTypeInformation -Encoding UTF8
 }
-Write-Log "Step 2: Adding Full Control (existing entries preserved)..." 'STEP'
-$grantArgs = @($Target)
+# One folder at a time and never /T here: the contents of a denied folder are
+# not known until it can be listed. /L makes icacls act on a symbolic link
+# itself instead of its destination (icacls reference).
+Write-Log "Step 2: Adding Full Control to each denied folder (existing entries preserved)..." 'STEP'
+$grantArgs = @()
 foreach ($g in $Grantees) { $grantArgs += @('/grant', "${g}:(OI)(CI)F") }
-$grantArgs += @('/T', '/C', '/Q')
-$grantRc = Invoke-Native -Exe 'icacls.exe' -Arguments $grantArgs
-if ($grantRc -ne 0) {
-    $repairCommandFailures++
-    Write-Log "The recursive permission grant returned $grantRc. Continuing the per-directory recovery; this run will report the command failure for review." 'WARN'
+$folderGrantFailures = 0
+foreach ($d in $denied) {
+    if (-not (Test-OrdinaryFolder -LiteralPath $d)) {
+        $folderGrantFailures++
+        Write-Log "Skipped '$d': its attributes could not be read, or it is a link." 'WARN'
+        continue
+    }
+    $grantRc = Invoke-Native -Exe 'icacls.exe' -Arguments (@($d) + $grantArgs + @('/C', '/Q', '/L')) -Quiet
+    if ($grantRc -ne 0) { $folderGrantFailures++ }
+}
+if ($folderGrantFailures -gt 0) {
+    $repairCommandFailures += $folderGrantFailures
+    Write-Log "The permission grant did not succeed on $folderGrantFailures folder(s). Continuing the per-directory recovery; this run will report the command failure for review." 'WARN'
 }
 
-# --- steps 3-4: iterative, per-directory ownership ---
+# --- step 3: iterative, per-directory ownership ---
 $pass = 0
 $remaining = if ($script:DryRun) { $denied } else { Get-DeniedPaths -Root $Target -MaxDepth $Depth }
 if (-not $script:DryRun -and $script:ScanIssues.Count -gt 0) {
@@ -2205,6 +2265,12 @@ while ($remaining.Count -gt 0 -and $pass -lt $MaxPasses -and -not $repairScanInc
     foreach ($d in $remaining) {
         $i++
         Write-Log ("  [{0}/{1}] {2}" -f $i, $remaining.Count, $d) 'INFO'
+
+        if (-not (Test-OrdinaryFolder -LiteralPath $d)) {
+            $repairCommandFailures++
+            Write-Log "Skipped '$d': its attributes could not be read, or it is a link." 'WARN'
+            continue
+        }
 
         $originalOwner = '(unreadable before takeown)'
         if (-not $script:DryRun) {
@@ -2247,10 +2313,8 @@ while ($remaining.Count -gt 0 -and $pass -lt $MaxPasses -and -not $repairScanInc
             $ownerRows | Export-Csv -LiteralPath $OwnerManifest -NoTypeInformation -Encoding UTF8
         }
 
-        $ga = @($d)
-        foreach ($g in $Grantees) { $ga += @('/grant', "${g}:(OI)(CI)F") }
-        $ga += @('/T', '/C', '/Q')
-        $directoryGrantRc = Invoke-Native -Exe 'icacls.exe' -Arguments $ga -Quiet
+        # This folder only. The scan after this pass looks at what it holds.
+        $directoryGrantRc = Invoke-Native -Exe 'icacls.exe' -Arguments (@($d) + $grantArgs + @('/C', '/Q', '/L')) -Quiet
         if ($directoryGrantRc -ne 0) {
             $repairCommandFailures++
             Write-Log "Permission grant failed for '$d' (exit $directoryGrantRc). Review run.log." 'WARN'
@@ -2284,6 +2348,33 @@ while ($remaining.Count -gt 0 -and $pass -lt $MaxPasses -and -not $repairScanInc
         break
     }
     $remaining = $next
+}
+
+# --- step 4: recursive grant, only on a tree that is fully known ---
+# This reaches files and folders that do not inherit from an unlocked parent.
+Write-Log "Step 4: Adding Full Control to everything below the target..." 'STEP'
+$runTreeGrant = $true
+if ($script:DryRun) {
+    Write-Log "  (a real run first checks that every folder can be listed and none is a link)" 'DRY'
+} elseif ($repairScanIncomplete -or $remaining.Count -gt 0) {
+    $runTreeGrant = $false
+    Write-Log "Skipped: some folders could not be checked. Permissions already added to single folders stay in place." 'WARN'
+} else {
+    $treeCheck = Get-TreeLinkCheck -Root $Target
+    if ($treeCheck.Links.Count -gt 0 -or $treeCheck.Unchecked.Count -gt 0) {
+        $runTreeGrant = $false
+        $repairScanIncomplete = $true
+        Write-Log "Skipped: $($treeCheck.Links.Count) reparse point(s) and $($treeCheck.Unchecked.Count) folder(s) that could not be listed. Permissions already added to single folders stay in place." 'FAIL'
+        $treeCheck.Links | Select-Object -First 25 | ForEach-Object { Write-Log "    link: $_" 'WARN' }
+        $treeCheck.Unchecked | Select-Object -First 25 | ForEach-Object { Write-Log "    not listed: $_" 'WARN' }
+    }
+}
+if ($runTreeGrant) {
+    $grantRc = Invoke-Native -Exe 'icacls.exe' -Arguments (@($Target) + $grantArgs + @('/T', '/C', '/Q', '/L'))
+    if ($grantRc -ne 0) {
+        $repairCommandFailures++
+        Write-Log "The recursive permission grant returned $grantRc. This run will report the command failure for review." 'WARN'
+    }
 }
 
 if (-not $script:DryRun -and $ownerRows.Count -gt 0) {

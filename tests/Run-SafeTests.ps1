@@ -122,6 +122,13 @@ function Get-DeniedPaths {
     foreach ($relative in $script:Fake.Scans[$index]) { $result.Add((Join-Path $Root $relative)) }
     return ,$result
 }
+function Test-OrdinaryFolder { param($LiteralPath); return ($script:Fake.LinkFolders -notcontains (Split-Path $LiteralPath -Leaf)) }
+function Get-TreeLinkCheck {
+    param($Root)
+    $index = [Math]::Min($script:Fake.TreeCalls, $script:Fake.TreeLinks.Count - 1)
+    $script:Fake.TreeCalls++
+    return [pscustomobject]@{ Links = @($script:Fake.TreeLinks[$index]); Unchecked = @($script:Fake.TreeUnchecked) }
+}
 function Get-Inventory {
     param($Root, $MaxDepth)
     $script:Fake.InventoryCalls++
@@ -161,6 +168,7 @@ function Invoke-MainTest {
         Prompts = 0; NativeCode = 0; SaveCode = 0; ScanCalls = 0; InventoryCalls = 0
         Scans = @(@('locked')); Loss = $false; Vanished = 0; Appeared = 0; OwnerChanged = 0; AttributesChanged = 0
         IncompleteScan = $false; ReparseScan = $false
+        LinkFolders = @(); TreeCalls = 0; TreeLinks = @(, @()); TreeUnchecked = @()
     }
     foreach ($key in $State.Keys) { $script:Fake[$key] = $State[$key] }
     $backup = Join-Path $script:Fixture ([guid]::NewGuid().ToString('N'))
@@ -345,6 +353,51 @@ try {
         Assert-Equal 0 $result.Code 'Nested repair exit'
         Assert-Equal 3 @($result.State.NativeCalls | Where-Object { $_.Exe -eq 'takeown.exe' }).Count 'Parent and child ownership attempts'
     }
+    Test-Case 'Repair grants on single folders until the whole tree has been checked' {
+        $result = Invoke-MainTest -Mode Repair -State @{
+            Scans = @(@('locked'), @('locked'), @('locked\child'), @(), @())
+        }
+        Assert-Equal 0 $result.Code 'Repair exit'
+        $calls = $result.State.NativeCalls.ToArray()
+        $recursive = @($calls | Where-Object { $_.Arguments -contains '/grant' -and $_.Arguments -contains '/T' })
+        Assert-Equal 1 $recursive.Count 'Recursive grants'
+        Assert-Equal $script:Target $recursive[0].Arguments[0] 'Recursive grant target'
+        Assert-True ([object]::ReferenceEquals($recursive[0], $calls[$calls.Count - 1])) 'The recursive grant must come after every unlock'
+        Assert-Equal 2 $result.State.TreeCalls 'Tree checks before the first change and before the recursive grant'
+    }
+    Test-Case 'Repair stops before the recursive grant when an unlocked folder held a link' {
+        $result = Invoke-MainTest -Mode Repair -State @{ Scans = @(@('locked'), @(), @()); TreeLinks = @(@(), @('locked\link')) }
+        Assert-Equal 1 $result.Code 'Repair exit'
+        Assert-Equal 0 @($result.State.NativeCalls | Where-Object { $_.Arguments -contains '/grant' -and $_.Arguments -contains '/T' }).Count 'Recursive grants'
+    }
+    Test-Case 'Repair stops before the recursive grant when a folder cannot be listed' {
+        $result = Invoke-MainTest -Mode Repair -State @{ Scans = @(@('locked'), @(), @()); TreeUnchecked = @('deep') }
+        Assert-Equal 1 $result.Code 'Repair exit'
+        Assert-Equal 0 @($result.State.NativeCalls | Where-Object { $_.Arguments -contains '/grant' -and $_.Arguments -contains '/T' }).Count 'Recursive grants'
+    }
+    Test-Case 'Repair refuses a link below the scan depth before any native changes' {
+        $result = Invoke-MainTest -Mode Repair -State @{ TreeLinks = @(, @('a\b\c\d\e\link')) }
+        Assert-Equal 1 $result.Code 'Repair exit'
+        Assert-Equal 0 $result.State.NativeCalls.Count 'Repair native calls'
+    }
+    Test-Case 'Repair leaves a denied item alone when it is a link or cannot be identified' {
+        $result = Invoke-MainTest -Mode Repair -State @{ LinkFolders = @('locked') }
+        Assert-Equal 1 $result.Code 'Repair exit'
+        Assert-Equal 0 @($result.State.NativeCalls | Where-Object { $_.Arguments -notcontains '/save' }).Count 'Changing commands'
+    }
+    Test-Case 'Repair and Restore icacls calls act on symbolic links themselves' {
+        $repair = Invoke-MainTest -Mode Repair -State @{ Scans = @(@('locked'), @('locked'), @(), @()) }
+        $restore = Invoke-MainTest -Mode Restore
+        $calls = @($repair.State.NativeCalls.ToArray() + $restore.State.NativeCalls.ToArray() | Where-Object { $_.Exe -eq 'icacls.exe' })
+        Assert-Equal 5 $calls.Count 'icacls calls'
+        Assert-Equal 0 @($calls | Where-Object { $_.Arguments -notcontains '/L' }).Count 'icacls calls without /L'
+    }
+    Test-Case 'Repair -DryRun prints the plan without executing it' {
+        $result = Invoke-MainTest -Mode Repair -Options @{ DryRun = $true; Force = $false }
+        Assert-Equal 0 $result.Code 'Repair dry-run exit'
+        Assert-Equal 0 @($result.State.NativeCalls | Where-Object Executed).Count 'Executed commands'
+        Assert-Equal 5 $result.State.NativeCalls.Count 'Previewed commands'
+    }
     Test-Case 'Report fails an incomplete scan instead of issuing a clean exit' {
         $result = Invoke-MainTest -Mode Report -State @{ Scans = @(@()); IncompleteScan = $true }
         Assert-Equal 1 $result.Code 'Incomplete report exit'
@@ -475,6 +528,29 @@ try {
             Assert-Equal 0 $denied.Count 'Root junction is not permission denied'
             Assert-Equal 1 $script:ScanIssues.Count 'Root junction warning'
             Assert-Equal 'ReparsePoint' $script:ScanIssues[0].Kind 'Root junction kind'
+        } finally { Remove-Item -LiteralPath $junction -Force }
+    }
+    Test-Case 'Tree check finds links at any depth without following them' {
+        . (Import-TestFunction 'Get-TreeLinkCheck')
+        . (Import-TestFunction 'Test-OrdinaryFolder')
+        $tree = Join-Path $script:Fixture 'tree-check'
+        $deep = $tree
+        foreach ($name in 1..7) { $deep = Join-Path $deep "level$name" }
+        New-Item -ItemType Directory -Path $deep -Force | Out-Null
+        $clean = Get-TreeLinkCheck -Root $tree
+        Assert-Equal 0 $clean.Links.Count 'Links in an ordinary tree'
+        Assert-Equal 0 $clean.Unchecked.Count 'Unchecked folders in an ordinary tree'
+        $junction = Join-Path $deep 'junction'
+        New-Item -ItemType Junction -Path $junction -Target $script:Fixture | Out-Null
+        try {
+            $found = Get-TreeLinkCheck -Root $tree
+            Assert-Equal 1 $found.Links.Count 'Links found'
+            Assert-Equal $junction $found.Links[0] 'Link path'
+            Assert-Equal 0 $found.Unchecked.Count 'Unchecked folders'
+            Assert-True (-not (Test-OrdinaryFolder -LiteralPath $junction)) 'A junction is not an ordinary folder'
+            Assert-True (Test-OrdinaryFolder -LiteralPath $deep) 'An ordinary folder'
+            Assert-True (-not (Test-OrdinaryFolder -LiteralPath (Join-Path $tree 'missing'))) 'An unreadable item is not assumed ordinary'
+            Assert-Equal 1 (Get-TreeLinkCheck -Root (Join-Path $tree 'missing')).Unchecked.Count 'A folder that cannot be read is reported'
         } finally { Remove-Item -LiteralPath $junction -Force }
     }
     Test-Case 'Output path validation rejects a junction ancestor before the leaf exists' {

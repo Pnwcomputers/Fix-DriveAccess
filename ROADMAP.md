@@ -13,7 +13,7 @@ Last checked against the code: Dec 29, 2026. The next steps, in order, are in [T
 
 **Not proven yet:**
 
-- The elevated self-test on the current script (version 16). See [#4](https://github.com/Pnwcomputers/Fix-DriveAccess/issues/4).
+- The elevated self-test on the current script (version 17). See [#4](https://github.com/Pnwcomputers/Fix-DriveAccess/issues/4).
 - Report, Rescue, Repair and Restore on a real drive with the current script.
 - Paths over 260 characters, encrypted (EFS) files, failing drives, very large folders, and running from WinPE.
 

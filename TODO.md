@@ -92,7 +92,7 @@ In this repository, "needs nothing" means the GitHub Windows runner can prove it
 - **Milestone:** M2
 - **Needs:** Windows, Jon
 - **From:** issue #4
-- **Why:** The 12 of 12 result is from version 12 of the script, and the script is now at version 16. The automated tests can't show how real Windows permissions behave.
+- **Why:** The 12 of 12 result is from version 12 of the script, and the script is now at version 17, which changed the order of the Repair steps. The automated tests can't show how real Windows permissions behave.
 - **Where:** `docs/VERIFICATION.md`, `README.md`, optional record under `docs/validation-records/`
 - **Done when:** the checklist in issue #4 is complete, with Pass, Fail or Skip for each of the 12 checks and the exact commit named.
 - **Issue:** #4
