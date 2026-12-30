@@ -32,6 +32,26 @@ Full defect analysis lives in [docs/VERIFICATION.md](docs/VERIFICATION.md).
   interrupted stages, late destination collisions and same-size/time corruption.
   Physical recovery, elevated SelfTest and WinPE build/boot remain unverified.
 
+## [17] - Unreleased
+
+### Changed
+- Repair unlocks denied folders one at a time. The recursive permission grant
+  now runs last, and only when every folder below the target can be listed and
+  none is a junction, symbolic link or mount point. Otherwise it is skipped,
+  the reason is listed and Repair returns `1`.
+- Repair looks for folder links at every depth before the first change, not
+  only within `-Depth`.
+- `icacls` calls in Repair and Restore pass `/L`, so a symbolic link is handled
+  as the link itself.
+
+- The destructive-switch guard reads the parsed scripts instead of single
+  lines, and also covers `Invoke-VerifiedRecovery.ps1` and `recovery/`. Run it
+  with `tests/Test-DestructiveSwitches.ps1`.
+
+### Verification limit
+- The safe tests use stand-ins for `icacls` and `takeown`. The elevated
+  self-test has not been run on this version.
+
 ## [16] - 2026-12-10
 
 ### Fixed

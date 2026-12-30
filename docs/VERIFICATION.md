@@ -27,6 +27,24 @@ operation was performed. Elevated legacy SelfTest, physical-drive recovery,
 ADK image creation, VM/physical WinPE boot, large-tree performance and power-loss
 durability remain unverified. These fixture results are not production readiness.
 
+## Version 17 — repair order (pending elevated self-test)
+
+Repair used to start with one recursive `icacls /grant ... /T` on the target.
+It now grants on each denied folder by itself, takes ownership only where that
+isn't enough, and scans again after each pass. The recursive grant runs last,
+after a check of the whole folder tree. The check never follows links. If it
+finds a folder link, or a folder it can't list, the recursive grant is skipped
+and Repair returns `1`.
+
+The [icacls reference](https://learn.microsoft.com/en-us/windows-server/administration/windows-commands/icacls)
+says `/L` "Performs the operation on a symbolic link instead of its
+destination." All `icacls` calls in Repair and Restore now pass it.
+
+The safe tests check the order and the switches with stand-ins, and the tree
+check with a real disposable junction. No `icacls` or `takeown` command was run
+for this change. The elevated self-test must pass before this version is used
+on a client drive.
+
 ## Version 16 — destination safety (pending Windows validation)
 
 Microsoft's [robocopy reference](https://learn.microsoft.com/en-us/windows-server/administration/windows-commands/robocopy)

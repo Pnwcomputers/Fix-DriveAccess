@@ -37,26 +37,6 @@ In this repository, "needs nothing" means the GitHub Windows runner can prove it
 - **Done when:** a safe test makes the probe throw, and the report warns that the result is unknown and doesn't print the "enforced" line.
 - **Issue:** none yet
 
-### DRIVE-03: The destructive-switch guard catches every way to add one
-
-- **Milestone:** M1
-- **Needs:** nothing
-- **From:** review of Dec 29
-- **Why:** The guard step in the Lint workflow matches single lines. Trying its patterns on edited copies of the script, it caught `/MIR` on the first `$roboArgs` line, but missed `/PURGE` on that array's continuation line, `/reset` and `/grant:r` in `$grantArgs`, and `takeown /R /D` on a real folder when `-AlwaysRun` is on the same line.
-- **Where:** `.github/workflows/lint.yml` ("Guard against destructive switches"), a small script under `tests/` so it can be run locally
-- **Done when:** the guard reads the parsed script instead of single lines, checks `Invoke-VerifiedRecovery.ps1` and `recovery/` too, passes on the current code, and a test shows it fails on each of the four missed cases.
-- **Issue:** none yet
-
-### DRIVE-04: The analyzer checks every script that ships
-
-- **Milestone:** M1
-- **Needs:** nothing
-- **From:** review of Dec 29
-- **Why:** PSScriptAnalyzer runs on `Fix-DriveAccess.ps1` only. `Invoke-VerifiedRecovery.ps1`, `recovery/PNWC.VerifiedRecovery.psm1` and `toolkit/PNWC.Toolkit.psm1` are parsed by the tests but never analyzed.
-- **Where:** `.github/workflows/lint.yml`. Pinning versions is separate work in [#6](https://github.com/Pnwcomputers/Fix-DriveAccess/issues/6); leave it out.
-- **Done when:** the Lint log names all four files as analyzed, and an error-level finding in any of them fails the job. Report findings in `toolkit/` in the issue instead of editing it: that folder is a copy whose original lives in PNWC-WinPE-Builder.
-- **Issue:** none yet
-
 ### DRIVE-05: Self-test messages match what happened
 
 - **Milestone:** M1
@@ -92,7 +72,7 @@ In this repository, "needs nothing" means the GitHub Windows runner can prove it
 - **Milestone:** M2
 - **Needs:** Windows, Jon
 - **From:** issue #4
-- **Why:** The 12 of 12 result is from version 12 of the script, and the script is now at version 16. The automated tests can't show how real Windows permissions behave.
+- **Why:** The 12 of 12 result is from version 12 of the script, and the script is now at version 17, which changed the order of the Repair steps. The automated tests can't show how real Windows permissions behave.
 - **Where:** `docs/VERIFICATION.md`, `README.md`, optional record under `docs/validation-records/`
 - **Done when:** the checklist in issue #4 is complete, with Pass, Fail or Skip for each of the 12 checks and the exact commit named.
 - **Issue:** #4
@@ -120,3 +100,5 @@ In this repository, "needs nothing" means the GitHub Windows runner can prove it
 ## Done
 
 - DRIVE-00: Roadmap, to-do list and an automatic check of their layout (Dec 29, 2026)
+- DRIVE-03: The destructive-switch guard reads the parsed scripts, covers `Invoke-VerifiedRecovery.ps1` and `recovery/` too, and has a test for each missed case (Dec 29, 2026)
+- DRIVE-04: PSScriptAnalyzer runs on `Fix-DriveAccess.ps1`, `Invoke-VerifiedRecovery.ps1`, `recovery/PNWC.VerifiedRecovery.psm1` and `toolkit/PNWC.Toolkit.psm1`, and an error in any of them fails the job (Dec 29, 2026)

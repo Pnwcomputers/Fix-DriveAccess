@@ -88,20 +88,36 @@ jobs:
       - name: Run PSScriptAnalyzer
         shell: powershell
         run: |
-          $results = Invoke-ScriptAnalyzer -Path .\Fix-DriveAccess.ps1 `
-            -Settings .\PSScriptAnalyzerSettings.psd1
-
-          if ($results) {
-            $results | Format-Table -AutoSize Severity, RuleName, Line, Message | Out-String -Width 200 | Write-Host
-            foreach ($r in $results) {
-              $lvl = if ($r.Severity -eq 'Error') { 'error' } else { 'warning' }
-              Write-Host "::$lvl file=Fix-DriveAccess.ps1,line=$($r.Line)::$($r.RuleName): $($r.Message)"
+          # Every script that ships. toolkit/ is a copy: report a finding there
+          # in the repository it comes from instead of editing it here.
+          $files = @(
+            'Fix-DriveAccess.ps1'
+            'Invoke-VerifiedRecovery.ps1'
+            'recovery/PNWC.VerifiedRecovery.psm1'
+            'toolkit/PNWC.Toolkit.psm1'
+          )
+          $errCount = 0
+          foreach ($file in $files) {
+            if (-not (Test-Path -LiteralPath $file)) {
+              Write-Host "::error::$file is missing, so it was not analyzed"
+              $errCount++
+              continue
             }
-          } else {
-            Write-Host "No findings."
+            Write-Host "Analyzing $file"
+            $results = @(Invoke-ScriptAnalyzer -Path $file -Settings .\PSScriptAnalyzerSettings.psd1)
+
+            if ($results.Count -gt 0) {
+              $results | Format-Table -AutoSize Severity, RuleName, Line, Message | Out-String -Width 200 | Write-Host
+              foreach ($r in $results) {
+                $lvl = if ($r.Severity -eq 'Error') { 'error' } else { 'warning' }
+                Write-Host "::$lvl file=$file,line=$($r.Line)::$($r.RuleName): $($r.Message)"
+              }
+            } else {
+              Write-Host "No findings."
+            }
+            $errCount += @($results | Where-Object { $_.Severity -eq 'Error' }).Count
           }
 
-          $errCount = @($results | Where-Object { $_.Severity -eq 'Error' }).Count
           if ($errCount -gt 0) {
             Write-Host "::error::$errCount PSScriptAnalyzer error(s)"
             exit 1
@@ -110,22 +126,6 @@ jobs:
       - name: Guard against destructive switches
         shell: powershell
         run: |
-          # These are the switches that delete or replace ACLs wholesale. They
-          # must never appear in an executed argument list. Documentation
-          # strings mentioning them are fine, so only real code is checked.
-          $lines = Get-Content .\Fix-DriveAccess.ps1
-          $bad = @()
-
-          # robocopy deleting switches, in an argument array assignment
-          $bad += $lines | Select-String -Pattern 'roboArgs\s*\+?=.*(/MIR|/PURGE|/MOV\b|/MOVE)'
-          # icacls ACL-destroying operations, in an argument array
-          $bad += $lines | Select-String -Pattern "Arguments.*'/reset'"
-          # the destructive takeown form, outside the %TEMP%-fenced self test
-          $bad += $lines | Select-String -Pattern "takeown.*'/R'.*'/D'" |
-                  Where-Object { $_.Line -notmatch 'AlwaysRun' }
-
-          if ($bad) {
-            foreach ($b in $bad) { Write-Host "::error::Destructive switch in executable code: $($b.Line.Trim())" }
-            exit 1
-          }
-          Write-Host "No destructive switches in executable code paths."
+          # Reads the parsed scripts. Runs locally too, on any PowerShell.
+          & .\tests\Test-DestructiveSwitches.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

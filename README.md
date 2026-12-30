@@ -133,9 +133,11 @@ vendored in `toolkit/`; bulk recovery data can stay on its dedicated volume.
    hardware write blocker and image the drive.
 6. Scans test directory enumeration within `-Depth`, not individual file reads.
    I/O errors are reported as incomplete; junctions and other reparse points
-   are excluded. Repair refuses a scan with these issues. Recursive native
-   grants can reach deeper than the scan, so this is not an isolation boundary
-   for an untrusted tree or protection against concurrent path changes.
+   are excluded. Repair refuses a scan with these issues, and refuses folder
+   links at any depth. Denied folders are unlocked one at a time; the recursive
+   grant runs last, and only when every folder can be listed and none is a
+   link. This is not an isolation boundary for an untrusted tree or protection
+   against concurrent path changes.
 
 ---
 
