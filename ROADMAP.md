@@ -23,7 +23,7 @@ Last checked against the code: Dec 29, 2026. The next steps, in order, are in [T
 
 A technician can take every "OK" line in a report at face value, because anything the script couldn't check, or stopped counting, is said out loud.
 
-- **Status:** not started
+- **Status:** in progress, DRIVE-03 and DRIVE-04 are done
 - **Done when:** DRIVE-01 to DRIVE-07 are done and the Lint workflow passes on `main` with the new checks in it.
 
 ### M2: The current version is proven on a bench PC

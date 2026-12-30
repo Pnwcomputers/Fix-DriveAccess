@@ -37,16 +37,6 @@ In this repository, "needs nothing" means the GitHub Windows runner can prove it
 - **Done when:** a safe test makes the probe throw, and the report warns that the result is unknown and doesn't print the "enforced" line.
 - **Issue:** none yet
 
-### DRIVE-04: The analyzer checks every script that ships
-
-- **Milestone:** M1
-- **Needs:** nothing
-- **From:** review of Dec 29
-- **Why:** PSScriptAnalyzer runs on `Fix-DriveAccess.ps1` only. `Invoke-VerifiedRecovery.ps1`, `recovery/PNWC.VerifiedRecovery.psm1` and `toolkit/PNWC.Toolkit.psm1` are parsed by the tests but never analyzed.
-- **Where:** `.github/workflows/lint.yml`. Pinning versions is separate work in [#6](https://github.com/Pnwcomputers/Fix-DriveAccess/issues/6); leave it out.
-- **Done when:** the Lint log names all four files as analyzed, and an error-level finding in any of them fails the job. Report findings in `toolkit/` in the issue instead of editing it: that folder is a copy whose original lives in PNWC-WinPE-Builder.
-- **Issue:** none yet
-
 ### DRIVE-05: Self-test messages match what happened
 
 - **Milestone:** M1
@@ -111,3 +101,4 @@ In this repository, "needs nothing" means the GitHub Windows runner can prove it
 
 - DRIVE-00: Roadmap, to-do list and an automatic check of their layout (Dec 29, 2026)
 - DRIVE-03: The destructive-switch guard reads the parsed scripts, covers `Invoke-VerifiedRecovery.ps1` and `recovery/` too, and has a test for each missed case (Dec 29, 2026)
+- DRIVE-04: PSScriptAnalyzer runs on `Fix-DriveAccess.ps1`, `Invoke-VerifiedRecovery.ps1`, `recovery/PNWC.VerifiedRecovery.psm1` and `toolkit/PNWC.Toolkit.psm1`, and an error in any of them fails the job (Dec 29, 2026)
