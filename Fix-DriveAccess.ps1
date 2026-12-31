@@ -968,8 +968,14 @@ function Test-OwnerRightsAce {
     # WRITE_DAC. Where present, taking ownership will not let us fix the DACL.
     param([string]$ItemPath)
     try {
-        $sddl = (Get-Acl -LiteralPath $ItemPath -ErrorAction Stop).Sddl
-        return ($sddl -match 'S-1-3-4')
+        $acl = Get-Acl -LiteralPath $ItemPath -ErrorAction Stop
+        $descriptor = [System.Security.AccessControl.RawSecurityDescriptor]::new($acl.GetSecurityDescriptorBinaryForm(), 0)
+        foreach ($ace in $descriptor.DiscretionaryAcl) {
+            if ($ace -is [System.Security.AccessControl.KnownAce] -and $ace.SecurityIdentifier.Value -eq 'S-1-3-4') {
+                return $true
+            }
+        }
+        return $false
     } catch { return $false }
 }
 
