@@ -193,6 +193,39 @@ try {
         Assert-Equal 0 $parseErrors.Count 'Parser errors'
     }
 
+    Test-Case 'OWNER RIGHTS detection uses the actual in-memory DACL trustee' {
+        . (Import-TestFunction 'Test-OwnerRightsAce')
+        # FileSecurity and its descriptor are fabricated in memory; no file is
+        # opened and no permissions are read or written on a real path.
+        $ownerRightsAcl = New-Object System.Security.AccessControl.FileSecurity
+        $ownerRightsAcl.SetSecurityDescriptorSddlForm('O:SYG:SYD:(A;;RC;;;S-1-3-4)')
+        $ordinaryAcl = New-Object System.Security.AccessControl.FileSecurity
+        $ordinaryAcl.SetSecurityDescriptorSddlForm('O:SYG:SYD:(A;;RC;;;SY)')
+        $similarSidAcl = New-Object System.Security.AccessControl.FileSecurity
+        $similarSidAcl.SetSecurityDescriptorSddlForm('O:SYG:SYD:(A;;RC;;;S-1-3-40)')
+        function Get-Acl {
+            [CmdletBinding()]
+            param([string]$LiteralPath)
+            switch ($LiteralPath) {
+                'owner-rights-fixture' { return $ownerRightsAcl }
+                'ordinary-fixture' { return $ordinaryAcl }
+                'similar-sid-fixture' { return $similarSidAcl }
+                'unreadable-fixture' { throw 'Simulated ACL read failure' }
+                default { throw "Unexpected fixture path: $LiteralPath" }
+            }
+        }
+        $detected = Test-OwnerRightsAce 'owner-rights-fixture'
+        $ordinary = Test-OwnerRightsAce 'ordinary-fixture'
+        $similar = Test-OwnerRightsAce 'similar-sid-fixture'
+        $unreadable = Test-OwnerRightsAce 'unreadable-fixture'
+        Write-Host ("OWNER RIGHTS fixture (PowerShell {0}): SDDL={1}; detected={2}; ordinary={3}; similar SID={4}; unreadable={5}" -f `
+            $PSVersionTable.PSVersion, $ownerRightsAcl.Sddl, $detected, $ordinary, $similar, $unreadable)
+        Assert-Equal $true $detected 'S-1-3-4 trustee must be detected'
+        Assert-Equal $false $ordinary 'Unrelated trustee must not be detected'
+        Assert-Equal $false $similar 'Similar SID prefix must not be detected'
+        Assert-Equal $false $unreadable 'ACL read failure must preserve false result'
+    }
+
     foreach ($modeToTest in @('Report', 'Repair', 'Restore', 'Rescue', 'SelfTest')) {
         Test-Case "$modeToTest -WhatIf never calls a native tool or asks for input" {
             $result = Invoke-MainTest -Mode $modeToTest -Options @{ WhatIf = $true; Force = $false }
