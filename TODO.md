@@ -17,16 +17,6 @@ In this repository, "needs nothing" means the GitHub Windows runner can prove it
 
 ## Open
 
-### DRIVE-01: The script recognises an OWNER RIGHTS entry
-
-- **Milestone:** M1
-- **Needs:** nothing
-- **From:** review of Dec 29
-- **Why:** `Test-OwnerRightsAce` looks for the text `S-1-3-4` in the permission string. Microsoft's [SID strings reference](https://learn.microsoft.com/en-us/windows/win32/secauthz/sid-strings) lists the short form `OW` for that account, so the check probably never matches and the README's "detected and reported" isn't true. Not yet confirmed on Windows, so prove it with the test first.
-- **Where:** `Fix-DriveAccess.ps1` (`Test-OwnerRightsAce`, line 929), `tests/Run-SafeTests.ps1`
-- **Done when:** a new safe test builds a security descriptor in memory with an S-1-3-4 entry and the function returns true, and returns false without one, on both PowerShell versions. If the old code already passes, record that and close the item.
-- **Issue:** none yet
-
 ### DRIVE-02: A permission probe that fails is reported as "unknown"
 
 - **Milestone:** M1
@@ -99,6 +89,7 @@ In this repository, "needs nothing" means the GitHub Windows runner can prove it
 
 ## Done
 
+- DRIVE-01: OWNER RIGHTS is detected by exact DACL trustee SID, verified with in-memory descriptors (#8)
 - DRIVE-00: Roadmap, to-do list and an automatic check of their layout (Dec 29, 2026)
 - DRIVE-03: The destructive-switch guard reads the parsed scripts, covers `Invoke-VerifiedRecovery.ps1` and `recovery/` too, and has a test for each missed case (Dec 29, 2026)
 - DRIVE-04: PSScriptAnalyzer runs on `Fix-DriveAccess.ps1`, `Invoke-VerifiedRecovery.ps1`, `recovery/PNWC.VerifiedRecovery.psm1` and `toolkit/PNWC.Toolkit.psm1`, and an error in any of them fails the job (Dec 29, 2026)
